@@ -266,6 +266,7 @@ class CommonMeasureService(CommonMessagingService):
         # where both IPv4 and IPv6 may be valid simultaneously.
         #########################################################################
 
+        await self._apply_cm_tftp_policy()
         self.logger.info(f'{self.log_prefix} - TFTP-SERVERS: ({self.tftp_servers[0]} | {self.tftp_servers[1].inet})')
 
         # Default to using the IPv4 TFTP server
@@ -735,6 +736,23 @@ class CommonMeasureService(CommonMessagingService):
                 self.build_transaction_msg(trans_id, pnm_fname)
 
         return ServiceStatusCode.SUCCESS
+
+    async def _apply_cm_tftp_policy(self) -> None:
+        """Send uploads of modems behind a CommScope/Arris CMTS to the CommScope TFTP server."""
+        from pypnm.lib.cm_tftp_policy import resolve_cm_tftp
+        try:
+            mac = str(self.cm.get_mac_address())
+            ipv4, path, cmts = await asyncio.to_thread(
+                resolve_cm_tftp, mac, str(self.tftp_servers[0].inet), self.tftp_path)
+        except Exception as exc:
+            self.logger.warning(f'{self.log_prefix} - CM TFTP policy skipped: {exc}')
+            return
+        if ipv4 != str(self.tftp_servers[0].inet) or path != self.tftp_path:
+            self.logger.info(
+                f'{self.log_prefix} - CMTS {cmts} is CommScope/Arris: TFTP '
+                f'{self.tftp_servers[0].inet} -> {ipv4}, path {self.tftp_path!r} -> {path!r}')
+            self.tftp_servers = (Inet(ipv4), self.tftp_servers[1])
+            self.tftp_path = path
 
     async def _check_and_wait_for_tftp_upload(self, filename: str, max_wait_count: int = 5) -> ServiceStatusCode:
         """
