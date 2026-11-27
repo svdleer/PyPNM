@@ -741,7 +741,7 @@ class CommonMeasureService(CommonMessagingService):
         """Send uploads of modems behind a CommScope/Arris CMTS to the CommScope TFTP server."""
         from pypnm.lib.cm_tftp_policy import resolve_cm_tftp
         try:
-            mac = str(self.cm.get_mac_address())
+            mac = str(self.cm.get_mac_address)
             ipv4, path, cmts = await asyncio.to_thread(
                 resolve_cm_tftp, mac, str(self.tftp_servers[0].inet), self.tftp_path)
         except Exception as exc:
