@@ -305,6 +305,22 @@ def test_plan_rejects_invalid_input(service: SignalQualityService, payload: dict
         service.create_plan(payload)
 
 
+def test_options_do_not_depend_on_the_cm_reset_schema(service: SignalQualityService,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lab regression: cm_reset tables cannot be created there, so options must not need them."""
+    from pypnm.api.routes.signal_quality import service as service_module
+
+    def broken_schema() -> None:
+        raise RuntimeError("cm_reset schema must not be touched")
+
+    reset = service_module.cm_reset_service
+    monkeypatch.setattr(reset, "ensure_schema", broken_schema)
+    monkeypatch.setattr(reset, "get_cmts_options", lambda: ["ccap1", "ccap2"])
+    monkeypatch.setattr(reset, "get_fiber_node_options", lambda cmts: [f"{cmts}-FN1"])
+    assert service.options_cmts() == ["ccap1", "ccap2"]
+    assert service.options_fiber_nodes("ccap1") == ["ccap1-FN1"]
+
+
 def test_job_dir_rejects_non_uuid(service: SignalQualityService) -> None:
     with pytest.raises(ValueError):
         service.job_dir("../../etc")

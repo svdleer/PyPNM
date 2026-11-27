@@ -75,12 +75,13 @@ class SignalQualityService(CmWriteService):
         self._schema_ensured = True
 
     # ── Options ───────────────────────────────────────────────────────────
+    # These read only inventory and topology tables. They deliberately do not
+    # call cm_reset_service.ensure_schema(): the reset tables are not needed here
+    # and cannot be created where the DB user lacks the REFERENCES privilege.
     def options_cmts(self) -> list[str]:
-        cm_reset_service.ensure_schema()
         return cm_reset_service.get_cmts_options()
 
     def options_fiber_nodes(self, cmts: str) -> list[str]:
-        cm_reset_service.ensure_schema()
         return cm_reset_service.get_fiber_node_options(cmts)
 
     # ── Paths ─────────────────────────────────────────────────────────────
