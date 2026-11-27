@@ -316,9 +316,7 @@ def test_options_do_not_depend_on_the_cm_reset_schema(service: SignalQualityServ
     reset = service_module.cm_reset_service
     monkeypatch.setattr(reset, "ensure_schema", broken_schema)
     monkeypatch.setattr(reset, "get_cmts_options", lambda: ["ccap1", "ccap2"])
-    monkeypatch.setattr(reset, "get_fiber_node_options", lambda cmts: [f"{cmts}-FN1"])
     assert service.options_cmts() == ["ccap1", "ccap2"]
-    assert service.options_fiber_nodes("ccap1") == ["ccap1-FN1"]
 
 
 def test_job_dir_rejects_non_uuid(service: SignalQualityService) -> None:

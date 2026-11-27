@@ -32,8 +32,18 @@ def options_cmts(limit: int = Query(5000, ge=1, le=10000)):
 
 
 @router.get("/options/fiber-nodes")
-def options_fiber_nodes(cmts: str = Query(..., max_length=128), limit: int = Query(5000, ge=1, le=10000)):
-    return {"status": "success", "fiber_nodes": service.options_fiber_nodes(cmts)[:limit]}
+async def options_fiber_nodes(cmts: str = Query(..., max_length=128), limit: int = Query(5000, ge=1, le=10000)):
+    """Fiber nodes whose home CMTS is `cmts` (most of their online modems are on it).
+
+    The first request for a CMTS starts a background build; poll until `building` is false.
+    """
+    try:
+        result = await asyncio.to_thread(service.fiber_node_options, cmts)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    result["fiber_nodes"] = result["fiber_nodes"][:limit]
+    result["details"] = result["details"][:limit]
+    return {"status": "success", **result}
 
 
 @router.get("/jobs", response_model=SqJobListResponse)

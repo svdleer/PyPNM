@@ -4,10 +4,15 @@ import json
 import logging
 import os
 import shutil
+import threading
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+import pymysql
+import pymysql.cursors
 
 from pypnm.api.routes.cm_reset.service import cm_reset_service
 from pypnm.api.routes.cm_snmp_write.service import CmWriteService
@@ -20,6 +25,51 @@ logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = ("running", "packaging", "waiting_window")
 RUNNABLE_STATUSES = ("scheduled", "waiting_window", "running", "packaging")
 FINAL_STATUSES = ("completed", "completed_with_errors", "failed", "cancelled")
+
+ONLINE_STATUSES = ("operational", "registrationComplete", "ipComplete", "online")
+FIBER_NODE_TTL = timedelta(hours=24)
+FIBER_NODE_RETRY_AFTER = 300  # seconds to wait before retrying a failed build
+
+# Both directions use the table's primary key (snapshot_id, bare_mac) on one side
+# and inventory's primary key (mac) or CMTS index on the other.
+_MAC_FROM_BARE = (
+    "CONCAT_WS(':', SUBSTR(t.bare_mac,1,2), SUBSTR(t.bare_mac,3,2), SUBSTR(t.bare_mac,5,2),"
+    " SUBSTR(t.bare_mac,7,2), SUBSTR(t.bare_mac,9,2), SUBSTR(t.bare_mac,11,2))"
+)
+_ONLINE_SQL = "(" + ",".join(f"'{s}'" for s in ONLINE_STATUSES) + ")"
+_NODES_ON_CMTS_SQL = f"""
+    SELECT t.fiber_node
+    FROM modem_inventory_current m
+    JOIN topology_fiber_node_map t
+      ON t.snapshot_id = %s
+     AND t.bare_mac = CONVERT(LOWER(REPLACE(m.mac, ':', '')) USING ascii) COLLATE ascii_bin
+    WHERE m.cmts = %s AND m.inventory_state <> 'retired' AND m.status IN {_ONLINE_SQL}
+      AND t.fiber_node IS NOT NULL AND TRIM(t.fiber_node) <> ''
+    GROUP BY t.fiber_node"""
+_NODE_DISTRIBUTION_SQL = """
+    SELECT t.fiber_node, m.cmts, COUNT(*) AS n
+    FROM topology_fiber_node_map t
+    JOIN modem_inventory_current m ON m.mac = {mac}
+    WHERE t.snapshot_id = %s AND t.fiber_node IN ({marks})
+      AND m.inventory_state <> 'retired' AND m.status IN {online}
+      AND m.cmts IS NOT NULL AND TRIM(m.cmts) <> ''
+    GROUP BY t.fiber_node, m.cmts"""
+
+
+def home_nodes(distribution: dict[str, dict[str, int]], cmts: str) -> list[dict[str, Any]]:
+    """Fiber nodes whose home CMTS is `cmts`.
+
+    A topology fiber node's modems are spread over several CMTS (vCCAP load
+    balancing, moved modems). The node belongs to the CMTS that serves most of
+    its online modems, so a node with one stray modem here is not listed here.
+    Ties list the node under every tied CMTS.
+    """
+    result = []
+    for name, per_cmts in distribution.items():
+        here = int(per_cmts.get(cmts, 0))
+        if here > 0 and here == max(per_cmts.values()):
+            result.append({"name": name, "modems_here": here, "modems_total": sum(per_cmts.values())})
+    return sorted(result, key=lambda row: row["name"])
 
 
 class SignalQualityService(CmWriteService):
@@ -34,6 +84,10 @@ class SignalQualityService(CmWriteService):
         super().__init__()
         self.base_dir = Path(os.environ.get("SQ_SNAPSHOT_DIR") or "/app/data/signal_quality")
         self.min_free_bytes = int(float(os.environ.get("SQ_MIN_FREE_GB", "2")) * 1024**3)
+        self._fn_guard = threading.Lock()        # protects the two collections below
+        self._fn_build_lock = threading.Lock()   # one heavy topology query at a time
+        self._fn_building: set[str] = set()
+        self._fn_errors: dict[str, tuple[float, str]] = {}
 
     # ── Schema ────────────────────────────────────────────────────────────
     def ensure_schema(self) -> None:
@@ -63,6 +117,16 @@ class SignalQualityService(CmWriteService):
                 finished_at DATETIME NULL,
                 INDEX idx_sq_target_job_state(job_id, state)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+            """CREATE TABLE IF NOT EXISTS sq_fiber_node_state (
+                cmts VARCHAR(128) NOT NULL PRIMARY KEY, snapshot_id BIGINT NOT NULL,
+                snapshot_date VARCHAR(16) NULL, node_count INT NOT NULL DEFAULT 0,
+                computed_at DATETIME NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+            """CREATE TABLE IF NOT EXISTS sq_fiber_node_cache (
+                cmts VARCHAR(128) NOT NULL, fiber_node VARCHAR(128) NOT NULL,
+                modems_here INT NOT NULL, modems_total INT NOT NULL,
+                PRIMARY KEY (cmts, fiber_node)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
         ]
         conn = self._connect(False)
         try:
@@ -81,8 +145,129 @@ class SignalQualityService(CmWriteService):
     def options_cmts(self) -> list[str]:
         return cm_reset_service.get_cmts_options()
 
-    def options_fiber_nodes(self, cmts: str) -> list[str]:
-        return cm_reset_service.get_fiber_node_options(cmts)
+    # ── Fiber nodes of a CMTS ─────────────────────────────────────────────
+    # Computing "which fiber nodes belong to this CMTS" scans the whole topology
+    # map and takes 30+ seconds on production, so it is built in the background,
+    # stored, and refreshed daily. Requests only ever read the stored result.
+    def _latest_snapshot(self) -> tuple[int, str] | None:
+        rows = self._query(
+            "SELECT s.id, s.snapshot_date FROM topology_snapshots s "
+            "JOIN topology_fiber_node_map_state ms ON ms.snapshot_id = s.id AND ms.state = 'complete' "
+            "ORDER BY s.snapshot_date DESC, s.id DESC LIMIT 1")
+        return (int(rows[0]["id"]), str(rows[0]["snapshot_date"])) if rows else None
+
+    def fiber_node_options(self, cmts: str) -> dict[str, Any]:
+        """Stored fiber nodes of one CMTS; starts a background build when missing or stale."""
+        self.ensure_schema()
+        cmts = str(cmts or "").strip()
+        if not cmts or not self._query("SELECT 1 AS x FROM modem_inventory_current WHERE cmts=%s LIMIT 1", (cmts,)):
+            raise ValueError("Unknown CMTS")
+        try:
+            snapshot = self._latest_snapshot()
+        except pymysql.err.ProgrammingError:
+            snapshot = None  # topology tables do not exist in this environment
+        if snapshot is None:
+            return {"available": False, "building": False, "stale": False, "error": None,
+                    "snapshot_date": None, "computed_at": None, "fiber_nodes": [], "details": [],
+                    "message": "No topology snapshot is available"}
+
+        state_rows = self._query("SELECT * FROM sq_fiber_node_state WHERE cmts=%s", (cmts,))
+        state = state_rows[0] if state_rows else None
+        computed_at = state["computed_at"].replace(tzinfo=timezone.utc) if state else None
+        fresh = bool(state) and int(state["snapshot_id"]) == snapshot[0] and \
+            datetime.now(timezone.utc) - computed_at < FIBER_NODE_TTL
+        with self._fn_guard:
+            failure = self._fn_errors.get(cmts)
+            retry_blocked = bool(failure) and time.monotonic() - failure[0] < FIBER_NODE_RETRY_AFTER
+            if not fresh and cmts not in self._fn_building and not retry_blocked:
+                self._fn_errors.pop(cmts, None)
+                self._fn_building.add(cmts)
+                threading.Thread(target=self._build_worker, args=(cmts, snapshot), daemon=True,
+                                 name=f"sq-fn-{cmts}").start()
+            building = cmts in self._fn_building
+            error = failure[1] if failure and not building else None
+
+        details = []
+        if state:
+            details = [
+                {"name": r["fiber_node"], "modems_here": int(r["modems_here"]), "modems_total": int(r["modems_total"])}
+                for r in self._query(
+                    "SELECT fiber_node, modems_here, modems_total FROM sq_fiber_node_cache "
+                    "WHERE cmts=%s ORDER BY fiber_node", (cmts,))
+            ]
+        return {"available": True, "building": building, "stale": bool(state) and not fresh, "error": error,
+                "snapshot_date": state["snapshot_date"] if state else snapshot[1],
+                "computed_at": self._dt(state["computed_at"]) if state else None,
+                "fiber_nodes": [d["name"] for d in details], "details": details}
+
+    def _connect_long(self):
+        """Connection for the heavy topology query (the shared one has a 60 s read timeout)."""
+        return pymysql.connect(
+            host=os.environ.get("DATA_DB_HOST") or os.environ.get("AUTH_DB_HOST", "127.0.0.1"),
+            port=int(os.environ.get("DATA_DB_PORT") or os.environ.get("AUTH_DB_PORT", "3306")),
+            user=os.environ.get("DATA_DB_USER") or os.environ.get("AUTH_DB_USER", "pypnm"),
+            password=os.environ.get("DATA_DB_PASSWORD") or os.environ.get("AUTH_DB_PASSWORD", "pypnm"),
+            database=self._db_name(), autocommit=False, cursorclass=pymysql.cursors.DictCursor,
+            connect_timeout=10, read_timeout=600, write_timeout=60,
+        )
+
+    @staticmethod
+    def _cap_statement_time(cursor, seconds: int = 300) -> None:
+        """Best-effort server-side cap so a runaway query cannot hold the database."""
+        for statement in (f"SET SESSION max_statement_time={seconds}",           # MariaDB
+                          f"SET SESSION MAX_EXECUTION_TIME={seconds * 1000}"):   # MySQL
+            try:
+                cursor.execute(statement)
+                return
+            except pymysql.err.OperationalError:
+                continue
+
+    def _build_worker(self, cmts: str, snapshot: tuple[int, str]) -> None:
+        try:
+            with self._fn_build_lock:  # never run two heavy topology scans at once
+                started = time.monotonic()
+                nodes = self._build_fiber_nodes(cmts, snapshot)
+                logger.info("Fiber nodes of %s built: %d nodes in %.1fs", cmts, len(nodes), time.monotonic() - started)
+        except Exception as exc:
+            logger.exception("Fiber node build failed for %s", cmts)
+            with self._fn_guard:
+                self._fn_errors[cmts] = (time.monotonic(), str(exc)[:300] or exc.__class__.__name__)
+        finally:
+            with self._fn_guard:
+                self._fn_building.discard(cmts)
+
+    def _build_fiber_nodes(self, cmts: str, snapshot: tuple[int, str]) -> list[dict[str, Any]]:
+        snapshot_id, snapshot_date = snapshot
+        conn = self._connect_long()
+        try:
+            with conn.cursor() as cur:
+                self._cap_statement_time(cur)
+                cur.execute(_NODES_ON_CMTS_SQL, (snapshot_id, cmts))
+                names = [row["fiber_node"] for row in cur.fetchall()]
+                distribution: dict[str, dict[str, int]] = {}
+                if names:
+                    sql = _NODE_DISTRIBUTION_SQL.format(
+                        mac=_MAC_FROM_BARE, marks=",".join(["%s"] * len(names)), online=_ONLINE_SQL)
+                    cur.execute(sql, (snapshot_id, *names))
+                    for row in cur.fetchall():
+                        distribution.setdefault(row["fiber_node"], {})[row["cmts"]] = int(row["n"])
+                nodes = home_nodes(distribution, cmts)
+                cur.execute("DELETE FROM sq_fiber_node_cache WHERE cmts=%s", (cmts,))
+                if nodes:
+                    cur.executemany(
+                        "INSERT INTO sq_fiber_node_cache (cmts,fiber_node,modems_here,modems_total) VALUES (%s,%s,%s,%s)",
+                        [(cmts, n["name"], n["modems_here"], n["modems_total"]) for n in nodes])
+                cur.execute(
+                    "REPLACE INTO sq_fiber_node_state (cmts,snapshot_id,snapshot_date,node_count,computed_at) "
+                    "VALUES (%s,%s,%s,%s,%s)",
+                    (cmts, snapshot_id, snapshot_date, len(nodes), self._now()))
+            conn.commit()
+            return nodes
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     # ── Paths ─────────────────────────────────────────────────────────────
     def job_dir(self, public_id: str) -> Path:
