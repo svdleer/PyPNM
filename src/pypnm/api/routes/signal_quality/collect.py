@@ -9,6 +9,7 @@ Units follow the DOCSIS MIBs:
 """
 from __future__ import annotations
 
+import random
 import re
 from datetime import datetime, timedelta
 from typing import Any
@@ -118,6 +119,27 @@ def clean_hex(value: Any) -> str:
 
 def mac_clean(mac: str) -> str:
     return re.sub(r"[^0-9a-fA-F]", "", str(mac or "")).lower()
+
+
+def sample_per_node(targets: list[dict[str, Any]], per_node: int, seed: str) -> list[dict[str, Any]]:
+    """Pick at most `per_node` modems from every fiber node; 0 keeps every modem.
+
+    The pick is random but reproducible for a given seed. When limiting, only
+    modems with an IP address compete for the slots, because the others cannot be
+    measured anyway. Modems without a fiber node form one group of their own.
+    """
+    if per_node <= 0:
+        return list(targets)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for target in targets:
+        if str(target.get("ip") or "").strip():
+            groups.setdefault(str(target.get("fiber_node") or ""), []).append(target)
+    rng = random.Random(seed)
+    chosen: list[dict[str, Any]] = []
+    for node in sorted(groups):
+        members = sorted(groups[node], key=lambda t: str(t["mac"]).lower())
+        chosen.extend(rng.sample(members, min(per_node, len(members))))
+    return chosen
 
 
 # ── Walk-result parsing ───────────────────────────────────────────────────
