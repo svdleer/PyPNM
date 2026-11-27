@@ -17,7 +17,7 @@ import pymysql.cursors
 from pypnm.api.routes.cm_reset.service import cm_reset_service
 from pypnm.api.routes.cm_snmp_write.service import CmWriteService
 
-from .collect import mac_clean, next_window_open, sample_per_node, validate_window
+from .collect import mac_clean, next_window_open, sample_per_node, sample_spread, spread_key, validate_window
 from .package import build_package
 
 logger = logging.getLogger(__name__)
@@ -27,7 +27,9 @@ RUNNABLE_STATUSES = ("scheduled", "waiting_window", "running", "packaging")
 FINAL_STATUSES = ("completed", "completed_with_errors", "failed", "cancelled")
 
 ONLINE_STATUSES = ("operational", "registrationComplete", "ipComplete", "online")
-DEFAULT_MODEMS_PER_NODE = 10   # 0 means every modem
+DEFAULT_MODEMS_PER_NODE = 10   # fiber node plans; 0 means every modem
+DEFAULT_MODEMS_PER_CMTS = 10   # whole-CMTS plans: total modems, spread over line cards
+MAX_MODEMS_PER_CMTS = 50
 FIBER_NODE_TTL = timedelta(hours=24)
 FIBER_NODE_RETRY_AFTER = 300  # seconds to wait before retrying a failed build
 
@@ -47,15 +49,12 @@ _NODES_ON_CMTS_SQL = f"""
     WHERE m.cmts = %s AND m.inventory_state <> 'retired' AND m.status IN {_ONLINE_SQL}
       AND t.fiber_node IS NOT NULL AND TRIM(t.fiber_node) <> ''
     GROUP BY t.fiber_node"""
-# Every online modem of a CMTS with its topology fiber node (NULL when unmapped).
-# Starts from the CMTS index and looks the map up by primary key.
-_CMTS_TARGETS_WITH_NODES_SQL = f"""
-    SELECT m.mac, m.ip, m.cmts, m.cmts_ip, t.fiber_node
-    FROM modem_inventory_current m
-    LEFT JOIN topology_fiber_node_map t
-      ON t.snapshot_id = %s
-     AND t.bare_mac = CONVERT(LOWER(REPLACE(m.mac, ':', '')) USING ascii) COLLATE ascii_bin
-    WHERE m.cmts = %s AND m.inventory_state <> 'retired' AND m.status IN {_ONLINE_SQL}"""
+# Reachable online modems of a CMTS with what is needed to spread a sample over line cards.
+_CMTS_POOL_SQL = f"""
+    SELECT mac, ip, cmts, cmts_ip, fiber_node, upstream_interface, cable_mac
+    FROM modem_inventory_current
+    WHERE cmts = %s AND inventory_state <> 'retired' AND status IN {_ONLINE_SQL}
+      AND ip IS NOT NULL AND TRIM(ip) <> ''"""
 _NODE_DISTRIBUTION_SQL = """
     SELECT t.fiber_node, m.cmts, COUNT(*) AS n
     FROM topology_fiber_node_map t
@@ -335,14 +334,24 @@ class SignalQualityService(CmWriteService):
         window_start = str(payload.get("window_start") or "01:00")
         window_end = str(payload.get("window_end") or "06:00")
         validate_window(window_start, window_end)
-        try:
-            per_node = int(payload.get("modems_per_fiber_node", DEFAULT_MODEMS_PER_NODE))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Modems per fiber node must be a whole number") from exc
-        if per_node < 0:
-            raise ValueError("Modems per fiber node cannot be negative (use 0 for all)")
-
         public_id = str(uuid.uuid4())
+        sampling: dict[str, Any]
+        if scope_type == "cmts":
+            # A whole CMTS: a small total, spread randomly over its line cards.
+            try:
+                amount = int(payload.get("modems_per_cmts", DEFAULT_MODEMS_PER_CMTS))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Modems to poll must be a whole number") from exc
+            if not 1 <= amount <= MAX_MODEMS_PER_CMTS:
+                raise ValueError(f"Modems to poll must be between 1 and {MAX_MODEMS_PER_CMTS}")
+        else:
+            try:
+                per_node = int(payload.get("modems_per_fiber_node", DEFAULT_MODEMS_PER_NODE))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Modems per fiber node must be a whole number") from exc
+            if per_node < 0:
+                raise ValueError("Modems per fiber node cannot be negative (use 0 for all)")
+
         resolved = self._resolve_plan_targets(scope_type, cmts, resolve_scope)
         targets: dict[str, dict[str, Any]] = {}
         for item in resolved:
@@ -351,10 +360,21 @@ class SignalQualityService(CmWriteService):
                 targets[mac] = item
         if not targets:
             raise ValueError("No online modems resolved from this scope")
-        available = len(targets) if per_node == 0 else sum(1 for t in targets.values() if str(t.get("ip") or "").strip())
-        sampled = sample_per_node(list(targets.values()), per_node, public_id)
-        if not sampled:
-            raise ValueError("None of the online modems in this scope has an IP address")
+        reachable = sum(1 for t in targets.values() if str(t.get("ip") or "").strip())
+
+        if scope_type == "cmts":
+            sampled = sample_spread(list(targets.values()), amount, public_id)
+            if not sampled:
+                raise ValueError("None of the online modems in this scope has an IP address")
+            self._attach_topology_nodes(sampled)
+            sampling = {"modems_per_cmts": amount, "modems_available": reachable,
+                        "line_cards_planned": len({spread_key(t) for t in sampled})}
+        else:
+            sampled = sample_per_node(list(targets.values()), per_node, public_id)
+            if not sampled:
+                raise ValueError("None of the online modems in this scope has an IP address")
+            sampling = {"modems_per_fiber_node": per_node,
+                        "modems_available": len(targets) if per_node == 0 else reachable}
         ordered = sorted(sampled, key=lambda t: (str(t.get("fiber_node") or ""), str(t["mac"]).lower()))
 
         start = payload.get("scheduled_start")
@@ -366,8 +386,7 @@ class SignalQualityService(CmWriteService):
         now = self._now()
         options = {
             "include_captures": bool(payload.get("include_captures", True)),
-            "modems_per_fiber_node": per_node,
-            "modems_available": available,
+            **sampling,
             "fiber_nodes_planned": len({str(t.get("fiber_node") or "") for t in ordered}),
         }
         requested_by = str(payload.get("requested_by") or "user")[:64]
@@ -407,15 +426,27 @@ class SignalQualityService(CmWriteService):
         return self.get_job(public_id)
 
     def _resolve_plan_targets(self, scope_type: str, cmts: str, resolve_scope: dict[str, Any]) -> list[dict[str, Any]]:
-        """Online modems of the scope. A CMTS plan carries each modem's topology fiber node."""
+        """Online modems of the scope. A whole-CMTS plan reads only reachable modems and what is
+        needed to spread the sample over line cards."""
         if scope_type == "cmts":
-            try:
-                snapshot = self._latest_snapshot()
-            except pymysql.err.ProgrammingError:
-                snapshot = None  # no topology tables here: fall back to the inventory's own fiber node
-            if snapshot:
-                return self._query(_CMTS_TARGETS_WITH_NODES_SQL, (snapshot[0], cmts))
+            return self._query(_CMTS_POOL_SQL, (cmts,))
         return cm_reset_service._resolve_targets(None, scope_type, resolve_scope)
+
+    def _attach_topology_nodes(self, chosen: list[dict[str, Any]]) -> None:
+        """Give the chosen modems their topology fiber node (the CMTS-reported name is mostly empty)."""
+        try:
+            snapshot = self._latest_snapshot()
+        except pymysql.err.ProgrammingError:
+            return  # no topology tables in this environment: keep the inventory's own fiber node
+        if not snapshot or not chosen:
+            return
+        bare = {mac_clean(t["mac"]): t for t in chosen}
+        rows = self._query(
+            f"SELECT bare_mac, fiber_node FROM topology_fiber_node_map WHERE snapshot_id=%s "
+            f"AND bare_mac IN ({','.join(['%s'] * len(bare))})", (snapshot[0], *bare))
+        for row in rows:
+            if row.get("fiber_node") and row["bare_mac"] in bare:
+                bare[row["bare_mac"]]["fiber_node"] = row["fiber_node"]
 
     # ── Reads ─────────────────────────────────────────────────────────────
     def get_job_row(self, public_id: str) -> dict[str, Any]:
@@ -463,8 +494,10 @@ class SignalQualityService(CmWriteService):
             "override_window": override,
             "include_captures": bool(options.get("include_captures", True)),
             "modems_per_fiber_node": int(options.get("modems_per_fiber_node", 0)),
+            "modems_per_cmts": options.get("modems_per_cmts"),
             "modems_available": options.get("modems_available"),
             "fiber_nodes_planned": options.get("fiber_nodes_planned"),
+            "line_cards_planned": options.get("line_cards_planned"),
             "scheduled_start": self._dt(row.get("scheduled_start")),
             "next_window_open": next_open,
             "started_at": self._dt(row.get("started_at")),

@@ -121,6 +121,46 @@ def mac_clean(mac: str) -> str:
     return re.sub(r"[^0-9a-fA-F]", "", str(mac or "")).lower()
 
 
+# Arris E6000 interface names carry <slot>/<port>/<channel>: "cable-upstream 3/0/1.0",
+# "cable-us-ofdma 3/0/25.0". The slot is the line card. Virtual and remote-PHY platforms
+# name their interfaces differently ("US-CH 51032097") and have no line cards.
+_E6000_INTERFACE = re.compile(r"^\s*cable-(?:upstream|us-ofdma|downstream|ds-ofdm)\s+(\d+)/\d+/\d+", re.IGNORECASE)
+
+
+def spread_key(modem: dict[str, Any]) -> str:
+    """Group used to spread a sample: the E6000 line card, else the MAC domain, else none."""
+    match = _E6000_INTERFACE.match(str(modem.get("upstream_interface") or ""))
+    if match:
+        return f"line card {match.group(1)}"
+    cable_mac = str(modem.get("cable_mac") or "").strip()
+    return f"mac domain {cable_mac}" if cable_mac else ""
+
+
+def sample_spread(targets: list[dict[str, Any]], amount: int, seed: str) -> list[dict[str, Any]]:
+    """Pick `amount` reachable modems at random, spread evenly over line cards.
+
+    Takes one random modem from each group in turn (groups in random order) until
+    the amount is reached, so the sample touches as many different line cards as
+    possible and the work can run in parallel. Reproducible for a given seed.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for target in targets:
+        if str(target.get("ip") or "").strip():
+            groups.setdefault(spread_key(target), []).append(target)
+    rng = random.Random(seed)
+    order = sorted(groups)
+    rng.shuffle(order)
+    for key in order:
+        groups[key] = sorted(groups[key], key=lambda t: str(t["mac"]).lower())
+        rng.shuffle(groups[key])
+    chosen: list[dict[str, Any]] = []
+    while len(chosen) < amount and any(groups.values()):
+        for key in order:
+            if groups[key] and len(chosen) < amount:
+                chosen.append(groups[key].pop())
+    return chosen
+
+
 def sample_per_node(targets: list[dict[str, Any]], per_node: int, seed: str) -> list[dict[str, Any]]:
     """Pick at most `per_node` modems from every fiber node; 0 keeps every modem.
 

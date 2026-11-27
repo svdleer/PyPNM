@@ -10,9 +10,14 @@ import pytest
 from pydantic import ValidationError
 
 from pypnm.api.routes.signal_quality import service as service_module
-from pypnm.api.routes.signal_quality.collect import sample_per_node
+from pypnm.api.routes.signal_quality.collect import sample_per_node, sample_spread, spread_key
 from pypnm.api.routes.signal_quality.schema import SqPlanRequest
-from pypnm.api.routes.signal_quality.service import DEFAULT_MODEMS_PER_NODE, SignalQualityService
+from pypnm.api.routes.signal_quality.service import (
+    DEFAULT_MODEMS_PER_CMTS,
+    DEFAULT_MODEMS_PER_NODE,
+    MAX_MODEMS_PER_CMTS,
+    SignalQualityService,
+)
 
 
 def modems(node: str | None, count: int, *, with_ip: bool = True, prefix: str = "aa") -> list[dict[str, Any]]:
@@ -145,9 +150,12 @@ def plan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(svc, "_connect", lambda autocommit=True: conn)
     monkeypatch.setattr(svc, "get_job", lambda public_id: {"public_id": public_id})
 
-    def run(resolved: list[dict[str, Any]], **payload: Any) -> PlanConn:
-        monkeypatch.setattr(svc, "_resolve_plan_targets", lambda scope_type, cmts, scope: resolved)
-        svc.create_plan({"scope": {"type": "cmts", "cmts": "ccap1"}, **payload})
+    monkeypatch.setattr(svc, "_attach_topology_nodes", lambda chosen: None)
+    node_scope = {"type": "fiber_node", "cmts": "ccap1", "fiber_nodes": ["FN-A", "FN-B", "FN-C"]}
+
+    def run(resolved: list[dict[str, Any]], scope: dict[str, Any] | None = None, **payload: Any) -> PlanConn:
+        monkeypatch.setattr(svc, "_resolve_plan_targets", lambda scope_type, cmts, resolve: resolved)
+        svc.create_plan({"scope": scope or node_scope, **payload})
         return conn
 
     run.service = svc  # type: ignore[attr-defined]
@@ -208,6 +216,121 @@ def test_same_job_id_gives_the_same_sample(plan) -> None:
            [t["mac"] for t in sample_per_node(pool, 10, "11111111-2222-3333-4444-555555555555")]
 
 
+# ── whole-CMTS plans: a small total spread over line cards ─────────────────
+def e6000(slot: int, count: int, prefix: str) -> list[dict[str, Any]]:
+    return [{**item, "upstream_interface": f"cable-upstream {slot}/0/{i % 4}.0", "cable_mac": f"cable-mac {slot}{i % 3}"}
+            for i, item in enumerate(modems(None, count, prefix=prefix))]
+
+
+def cards(chosen: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in chosen:
+        key = spread_key(item)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+@pytest.mark.parametrize("interface,cable_mac,expected", [
+    ("cable-upstream 3/0/1.0", "cable-mac 25", "line card 3"),
+    ("cable-us-ofdma 12/0/25.0", None, "line card 12"),
+    ("Cable-Upstream 4/1/2.0", "x", "line card 4"),
+    ("US-CH 51032097", "CATV-MAC 32", "mac domain CATV-MAC 32"),
+    ("RPHY Logical Upstream Channel 0:0/0.0/0", "CATV-MAC 7", "mac domain CATV-MAC 7"),
+    ("US-CH 51032097", None, ""),
+    (None, None, ""),
+])
+def test_spread_key(interface: str | None, cable_mac: str | None, expected: str) -> None:
+    assert spread_key({"upstream_interface": interface, "cable_mac": cable_mac}) == expected
+
+
+def test_sample_touches_every_line_card_before_repeating_one() -> None:
+    pool = e6000(1, 300, "a1") + e6000(2, 300, "a2") + e6000(3, 300, "a3") + e6000(4, 40, "a4")
+    assert cards(sample_spread(pool, 4, "seed")) == {"line card 1": 1, "line card 2": 1, "line card 3": 1, "line card 4": 1}
+    ten = cards(sample_spread(pool, 10, "seed"))
+    assert sum(ten.values()) == 10 and max(ten.values()) - min(ten.values()) <= 1 and len(ten) == 4
+
+
+def test_sample_with_fewer_amount_than_line_cards_picks_distinct_cards() -> None:
+    pool = [m for slot in range(1, 9) for m in e6000(slot, 20, f"b{slot}")]
+    picked = cards(sample_spread(pool, 5, "seed"))
+    assert len(picked) == 5 and set(picked.values()) == {1}
+
+
+def test_sample_uses_what_is_left_when_a_line_card_runs_dry() -> None:
+    pool = e6000(1, 2, "a1") + e6000(2, 30, "a2")
+    assert cards(sample_spread(pool, 10, "seed")) == {"line card 1": 2, "line card 2": 8}
+
+
+def test_sample_returns_everything_when_the_cmts_has_fewer_modems_than_asked() -> None:
+    assert len(sample_spread(e6000(1, 4, "a1"), 50, "seed")) == 4
+
+
+def test_sample_ignores_modems_without_ip_and_never_repeats_one() -> None:
+    pool = e6000(1, 20, "a1") + [{**m, "ip": None} for m in e6000(2, 20, "a2")]
+    chosen = sample_spread(pool, 30, "seed")
+    assert len(chosen) == 20 and {spread_key(m) for m in chosen} == {"line card 1"}
+    assert len({m["mac"] for m in chosen}) == len(chosen)
+
+
+def test_sample_without_line_cards_is_a_plain_random_pick() -> None:
+    pool = modems(None, 200)
+    first = [m["mac"] for m in sample_spread(pool, 10, "j1")]
+    assert len(first) == 10 and first == [m["mac"] for m in sample_spread(pool, 10, "j1")]
+    assert first != [m["mac"] for m in sample_spread(pool, 10, "j2")]
+
+
+def test_sample_choice_varies_with_the_seed_but_not_with_input_order() -> None:
+    pool = e6000(1, 100, "a1") + e6000(2, 100, "a2")
+    assert {m["mac"] for m in sample_spread(pool, 10, "s")} == {m["mac"] for m in sample_spread(list(reversed(pool)), 10, "s")}
+    assert {m["mac"] for m in sample_spread(pool, 10, "s")} != {m["mac"] for m in sample_spread(pool, 10, "t")}
+
+
+CMTS_SCOPE = {"type": "cmts", "cmts": "ccap1"}
+
+
+def test_cmts_plan_defaults_to_ten_spread_over_line_cards(plan) -> None:
+    conn = plan(e6000(1, 500, "a1") + e6000(2, 500, "a2") + e6000(3, 500, "a3"), scope=CMTS_SCOPE)
+    assert len(conn.target_rows) == 10
+    assert conn.job_options["modems_per_cmts"] == DEFAULT_MODEMS_PER_CMTS == 10
+    assert conn.job_options["modems_available"] == 1500 and conn.job_options["line_cards_planned"] == 3
+    assert "modems_per_fiber_node" not in conn.job_options
+
+
+def test_cmts_plan_accepts_one_to_fifty(plan) -> None:
+    pool = e6000(1, 500, "a1") + e6000(2, 500, "a2")
+    conn = plan(pool, scope=CMTS_SCOPE, modems_per_cmts=1)
+    assert len(conn.target_rows) == 1
+    conn.log.clear()  # both plans share one fake connection
+    conn = plan(pool, scope=CMTS_SCOPE, modems_per_cmts=MAX_MODEMS_PER_CMTS)
+    assert len(conn.target_rows) == 50 and len({row[1] for row in conn.target_rows}) == 50
+
+
+@pytest.mark.parametrize("value,message", [(0, "between 1 and 50"), (51, "between 1 and 50"), (-3, "between 1 and 50"),
+                                          ("many", "whole number")])
+def test_cmts_plan_rejects_amounts_outside_one_to_fifty(plan, value: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        plan(e6000(1, 100, "a1"), scope=CMTS_SCOPE, modems_per_cmts=value)
+
+
+def test_cmts_plan_ignores_the_per_fiber_node_setting(plan) -> None:
+    conn = plan(e6000(1, 100, "a1"), scope=CMTS_SCOPE, modems_per_fiber_node=0)
+    assert len(conn.target_rows) == 10  # 0 (all) must not turn a CMTS plan into every modem
+
+
+def test_cmts_plan_with_no_reachable_modems_is_refused(plan) -> None:
+    with pytest.raises(ValueError, match="has an IP address"):
+        plan([{**m, "ip": None} for m in e6000(1, 5, "a1")], scope=CMTS_SCOPE)
+
+
+def test_request_schema_limits_modems_per_cmts() -> None:
+    base = {"scope": CMTS_SCOPE, "confirmation_password": "p"}
+    assert SqPlanRequest(**base).modems_per_cmts == 10
+    assert SqPlanRequest(**base, modems_per_cmts=50).modems_per_cmts == 50
+    for bad in (0, 51, -1, "x"):
+        with pytest.raises(ValidationError):
+            SqPlanRequest(**base, modems_per_cmts=bad)
+
+
 # ── resolving the scope ────────────────────────────────────────────────────
 @pytest.fixture
 def resolver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -220,16 +343,36 @@ def resolver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return svc, seen
 
 
-def test_cmts_plan_reads_each_modems_topology_node(resolver, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cmts_plan_reads_only_reachable_online_modems_with_their_line_card_fields(resolver) -> None:
     svc, seen = resolver
-    monkeypatch.setattr(svc, "_latest_snapshot", lambda: (6, "20260619"))
     assert svc._resolve_plan_targets("cmts", "ccap1", {"cmts": ["ccap1"]}) == [{"mac": "m"}]
     sql, params = seen["queries"][0]
-    assert "LEFT JOIN topology_fiber_node_map" in sql and params == (6, "ccap1") and seen["reset"] == []
+    assert params == ("ccap1",) and seen["reset"] == []
+    assert "upstream_interface" in sql and "cable_mac" in sql and "ip IS NOT NULL" in sql and "'retired'" in sql
+    assert "topology" not in sql  # the heavy topology join is not needed to pick modems
+
+
+def test_fiber_node_plan_uses_the_selected_nodes(resolver) -> None:
+    svc, seen = resolver
+    scope = {"cmts": "ccap1", "fiber_nodes": ["FN-A", "FN-B"]}
+    assert svc._resolve_plan_targets("fiber_node", "ccap1", scope) == [{"mac": "r"}]
+    assert seen["reset"] == [("fiber_node", scope)] and seen["queries"] == []
+
+
+def test_chosen_modems_get_their_topology_fiber_node(resolver, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, seen = resolver
+    monkeypatch.setattr(svc, "_latest_snapshot", lambda: (6, "20260619"))
+    monkeypatch.setattr(svc, "_query", lambda sql, params=(): seen["queries"].append((sql, params)) or [
+        {"bare_mac": "aa0000000000", "fiber_node": "UT-0091"}, {"bare_mac": "ffffffffffff", "fiber_node": "NOT-CHOSEN"}])
+    chosen = [{"mac": "aa:00:00:00:00:00", "fiber_node": None}, {"mac": "bb:00:00:00:00:00", "fiber_node": "keep-me"}]
+    svc._attach_topology_nodes(chosen)
+    assert [c["fiber_node"] for c in chosen] == ["UT-0091", "keep-me"]
+    sql, params = seen["queries"][0]
+    assert params == (6, "aa0000000000", "bb0000000000") and sql.count("%s") == 3  # one lookup for just the chosen modems
 
 
 @pytest.mark.parametrize("snapshot", [None, pymysql.err.ProgrammingError(1146, "no topology table")])
-def test_cmts_plan_without_topology_falls_back_to_the_inventory(resolver, monkeypatch: pytest.MonkeyPatch, snapshot: Any) -> None:
+def test_without_topology_data_the_inventory_fiber_node_is_kept(resolver, monkeypatch: pytest.MonkeyPatch, snapshot: Any) -> None:
     svc, seen = resolver
 
     def latest() -> Any:
@@ -238,16 +381,9 @@ def test_cmts_plan_without_topology_falls_back_to_the_inventory(resolver, monkey
         return snapshot
 
     monkeypatch.setattr(svc, "_latest_snapshot", latest)
-    assert svc._resolve_plan_targets("cmts", "ccap1", {"cmts": ["ccap1"]}) == [{"mac": "r"}]
-    assert seen["reset"] == [("cmts", {"cmts": ["ccap1"]})] and seen["queries"] == []
-
-
-def test_fiber_node_plan_uses_the_selected_nodes(resolver, monkeypatch: pytest.MonkeyPatch) -> None:
-    svc, seen = resolver
-    monkeypatch.setattr(svc, "_latest_snapshot", lambda: (6, "20260619"))
-    scope = {"cmts": "ccap1", "fiber_nodes": ["FN-A", "FN-B"]}
-    assert svc._resolve_plan_targets("fiber_node", "ccap1", scope) == [{"mac": "r"}]
-    assert seen["reset"] == [("fiber_node", scope)] and seen["queries"] == []
+    chosen = [{"mac": "aa:00:00:00:00:00", "fiber_node": "inventory-name"}]
+    svc._attach_topology_nodes(chosen)
+    assert chosen[0]["fiber_node"] == "inventory-name" and seen["queries"] == []
 
 
 def test_job_view_reports_the_sampling_choice(plan) -> None:

@@ -17,7 +17,8 @@ class SqPlanRequest(BaseModel):
     override_window: bool = False
     scheduled_start: datetime | None = None
     include_captures: bool = True
-    modems_per_fiber_node: int = Field(default=10, ge=0, le=100000, description="0 = every modem")
+    modems_per_fiber_node: int = Field(default=10, ge=0, le=100000, description="Fiber node plans; 0 = every modem")
+    modems_per_cmts: int = Field(default=10, ge=1, le=50, description="Whole-CMTS plans: total modems, spread over line cards")
     requested_by: str | None = Field(default=None, max_length=64)
     confirmation_password: str = Field(min_length=1, max_length=256)
 
@@ -38,8 +39,10 @@ class SqJob(BaseModel):
     override_window: bool = False
     include_captures: bool = True
     modems_per_fiber_node: int = 0
+    modems_per_cmts: int | None = None
     modems_available: int | None = None
     fiber_nodes_planned: int | None = None
+    line_cards_planned: int | None = None
     scheduled_start: str | None = None
     next_window_open: str | None = None
     started_at: str | None = None
