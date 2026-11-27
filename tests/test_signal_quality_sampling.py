@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from pypnm.api.routes.signal_quality import service as service_module
-from pypnm.api.routes.signal_quality.collect import sample_per_node, sample_spread, spread_key
+from pypnm.api.routes.signal_quality.collect import linecard_of, sample_per_node, sample_spread
 from pypnm.api.routes.signal_quality.schema import SqPlanRequest
 from pypnm.api.routes.signal_quality.service import (
     DEFAULT_MODEMS_PER_CMTS,
@@ -222,67 +222,98 @@ def e6000(slot: int, count: int, prefix: str) -> list[dict[str, Any]]:
             for i, item in enumerate(modems(None, count, prefix=prefix))]
 
 
-def cards(chosen: list[dict[str, Any]]) -> dict[str, int]:
+def odd(count: int, prefix: str) -> list[dict[str, Any]]:
+    """Modems whose interface names no line card, each in its own MAC domain (as seen on production)."""
+    return [{**item, "upstream_interface": f"US-CH {5000 + i}", "cable_mac": f"cable-mac {90 + i}"}
+            for i, item in enumerate(modems(None, count, prefix=prefix))]
+
+
+def per_card(chosen: list[dict[str, Any]]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for item in chosen:
-        key = spread_key(item)
+        key = linecard_of(item) or "none"
         counts[key] = counts.get(key, 0) + 1
     return counts
 
 
-@pytest.mark.parametrize("interface,cable_mac,expected", [
-    ("cable-upstream 3/0/1.0", "cable-mac 25", "line card 3"),
-    ("cable-us-ofdma 12/0/25.0", None, "line card 12"),
-    ("Cable-Upstream 4/1/2.0", "x", "line card 4"),
-    ("US-CH 51032097", "CATV-MAC 32", "mac domain CATV-MAC 32"),
-    ("RPHY Logical Upstream Channel 0:0/0.0/0", "CATV-MAC 7", "mac domain CATV-MAC 7"),
-    ("US-CH 51032097", None, ""),
-    (None, None, ""),
+@pytest.mark.parametrize("interface,expected", [
+    ("cable-upstream 3/0/1.0", "3"),
+    ("cable-us-ofdma 12/0/25.0", "12"),
+    ("Cable-Upstream 4/1/2.0", "4"),
+    ("US-CH 51032097", None),
+    ("RPHY Logical Upstream Channel 0:0/0.0/0", None),
+    ("", None),
+    (None, None),
 ])
-def test_spread_key(interface: str | None, cable_mac: str | None, expected: str) -> None:
-    assert spread_key({"upstream_interface": interface, "cable_mac": cable_mac}) == expected
+def test_linecard_of(interface: str | None, expected: str | None) -> None:
+    assert linecard_of({"upstream_interface": interface}) == expected
 
 
 def test_sample_touches_every_line_card_before_repeating_one() -> None:
     pool = e6000(1, 300, "a1") + e6000(2, 300, "a2") + e6000(3, 300, "a3") + e6000(4, 40, "a4")
-    assert cards(sample_spread(pool, 4, "seed")) == {"line card 1": 1, "line card 2": 1, "line card 3": 1, "line card 4": 1}
-    ten = cards(sample_spread(pool, 10, "seed"))
-    assert sum(ten.values()) == 10 and max(ten.values()) - min(ten.values()) <= 1 and len(ten) == 4
+    four, cards_used = sample_spread(pool, 4, "seed")
+    assert per_card(four) == {"1": 1, "2": 1, "3": 1, "4": 1} and cards_used == 4
+    ten, _ = sample_spread(pool, 10, "seed")
+    counts = per_card(ten)
+    assert sum(counts.values()) == 10 and len(counts) == 4 and max(counts.values()) - min(counts.values()) <= 1
+
+
+def test_odd_modems_do_not_crowd_out_the_real_line_cards() -> None:
+    """Production regression: 13 odd modems among 9,200 used to take 7 of 10 default picks."""
+    pool = e6000(1, 3000, "a1") + e6000(2, 2900, "a2") + e6000(3, 2800, "a3") + e6000(4, 500, "a4") + odd(13, "ff")
+    for seed in ("s1", "s2", "s3", "s4", "s5"):
+        ten, cards_used = sample_spread(pool, 10, seed)
+        assert "none" not in per_card(ten) and cards_used == 4, (seed, per_card(ten))
+        fifty, _ = sample_spread(pool, 50, seed)
+        counts = per_card(fifty)
+        assert "none" not in counts and set(counts) == {"1", "2", "3", "4"}
+        assert max(counts.values()) - min(counts.values()) <= 1
 
 
 def test_sample_with_fewer_amount_than_line_cards_picks_distinct_cards() -> None:
     pool = [m for slot in range(1, 9) for m in e6000(slot, 20, f"b{slot}")]
-    picked = cards(sample_spread(pool, 5, "seed"))
-    assert len(picked) == 5 and set(picked.values()) == {1}
+    picked, cards_used = sample_spread(pool, 5, "seed")
+    assert cards_used == 5 and set(per_card(picked).values()) == {1}
 
 
-def test_sample_uses_what_is_left_when_a_line_card_runs_dry() -> None:
+def test_unplaced_modems_are_used_only_when_the_line_cards_run_dry() -> None:
+    pool = e6000(1, 2, "a1") + e6000(2, 3, "a2") + odd(20, "ff")
+    chosen, cards_used = sample_spread(pool, 10, "seed")
+    assert len(chosen) == 10 and cards_used == 2
+    assert per_card(chosen)["1"] == 2 and per_card(chosen)["2"] == 3 and per_card(chosen)["none"] == 5
+
+
+def test_sample_uses_what_is_left_when_one_line_card_runs_dry() -> None:
     pool = e6000(1, 2, "a1") + e6000(2, 30, "a2")
-    assert cards(sample_spread(pool, 10, "seed")) == {"line card 1": 2, "line card 2": 8}
+    assert per_card(sample_spread(pool, 10, "seed")[0]) == {"1": 2, "2": 8}
 
 
 def test_sample_returns_everything_when_the_cmts_has_fewer_modems_than_asked() -> None:
-    assert len(sample_spread(e6000(1, 4, "a1"), 50, "seed")) == 4
+    chosen, _ = sample_spread(e6000(1, 4, "a1"), 50, "seed")
+    assert len(chosen) == 4
 
 
 def test_sample_ignores_modems_without_ip_and_never_repeats_one() -> None:
     pool = e6000(1, 20, "a1") + [{**m, "ip": None} for m in e6000(2, 20, "a2")]
-    chosen = sample_spread(pool, 30, "seed")
-    assert len(chosen) == 20 and {spread_key(m) for m in chosen} == {"line card 1"}
+    chosen, cards_used = sample_spread(pool, 30, "seed")
+    assert len(chosen) == 20 and per_card(chosen) == {"1": 20} and cards_used == 1
     assert len({m["mac"] for m in chosen}) == len(chosen)
 
 
-def test_sample_without_line_cards_is_a_plain_random_pick() -> None:
-    pool = modems(None, 200)
-    first = [m["mac"] for m in sample_spread(pool, 10, "j1")]
-    assert len(first) == 10 and first == [m["mac"] for m in sample_spread(pool, 10, "j1")]
-    assert first != [m["mac"] for m in sample_spread(pool, 10, "j2")]
+def test_cmts_without_line_cards_gets_a_plain_random_pick() -> None:
+    pool = odd(200, "cc")
+    first, cards_used = sample_spread(pool, 10, "j1")
+    assert len(first) == 10 and cards_used == 0
+    assert [m["mac"] for m in first] == [m["mac"] for m in sample_spread(pool, 10, "j1")[0]]
+    assert [m["mac"] for m in first] != [m["mac"] for m in sample_spread(pool, 10, "j2")[0]]
+    assert len({m["mac"] for m in first}) == 10
 
 
 def test_sample_choice_varies_with_the_seed_but_not_with_input_order() -> None:
     pool = e6000(1, 100, "a1") + e6000(2, 100, "a2")
-    assert {m["mac"] for m in sample_spread(pool, 10, "s")} == {m["mac"] for m in sample_spread(list(reversed(pool)), 10, "s")}
-    assert {m["mac"] for m in sample_spread(pool, 10, "s")} != {m["mac"] for m in sample_spread(pool, 10, "t")}
+    pick = lambda items, seed: {m["mac"] for m in sample_spread(items, 10, seed)[0]}  # noqa: E731
+    assert pick(pool, "s") == pick(list(reversed(pool)), "s")
+    assert pick(pool, "s") != pick(pool, "t")
 
 
 CMTS_SCOPE = {"type": "cmts", "cmts": "ccap1"}

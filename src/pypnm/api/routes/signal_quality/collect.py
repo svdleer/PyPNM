@@ -127,38 +127,48 @@ def mac_clean(mac: str) -> str:
 _E6000_INTERFACE = re.compile(r"^\s*cable-(?:upstream|us-ofdma|downstream|ds-ofdm)\s+(\d+)/\d+/\d+", re.IGNORECASE)
 
 
-def spread_key(modem: dict[str, Any]) -> str:
-    """Group used to spread a sample: the E6000 line card, else the MAC domain, else none."""
+def linecard_of(modem: dict[str, Any]) -> str | None:
+    """E6000 line-card slot of a modem, or None when its interface does not name one."""
     match = _E6000_INTERFACE.match(str(modem.get("upstream_interface") or ""))
-    if match:
-        return f"line card {match.group(1)}"
-    cable_mac = str(modem.get("cable_mac") or "").strip()
-    return f"mac domain {cable_mac}" if cable_mac else ""
+    return match.group(1) if match else None
 
 
-def sample_spread(targets: list[dict[str, Any]], amount: int, seed: str) -> list[dict[str, Any]]:
-    """Pick `amount` reachable modems at random, spread evenly over line cards.
+def sample_spread(targets: list[dict[str, Any]], amount: int, seed: str) -> tuple[list[dict[str, Any]], int]:
+    """Pick `amount` reachable modems at random, spread evenly over the CMTS's line cards.
 
-    Takes one random modem from each group in turn (groups in random order) until
-    the amount is reached, so the sample touches as many different line cards as
-    possible and the work can run in parallel. Reproducible for a given seed.
+    Returns (chosen modems, number of distinct line cards among them).
+
+    Where the CMTS reports line cards (E6000) the pick takes one random modem from each
+    line card in turn, so the sample touches as many line cards as possible and the work
+    can run in parallel. Modems whose interface names no line card are used only to fill
+    up when the line cards run dry: a handful of odd modems must not crowd out the real
+    line cards. Where there are no line cards the pick is a plain random sample.
+    Reproducible for a given seed.
     """
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for target in targets:
-        if str(target.get("ip") or "").strip():
-            groups.setdefault(spread_key(target), []).append(target)
+    reachable = [t for t in targets if str(t.get("ip") or "").strip()]
+    reachable.sort(key=lambda t: str(t["mac"]).lower())
     rng = random.Random(seed)
-    order = sorted(groups)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    unplaced: list[dict[str, Any]] = []
+    for target in reachable:
+        slot = linecard_of(target)
+        (groups.setdefault(slot, []) if slot is not None else unplaced).append(target)
+    if not groups:
+        return rng.sample(unplaced, min(amount, len(unplaced))), 0
+
+    order = sorted(groups, key=lambda s: (len(s), s))
     rng.shuffle(order)
-    for key in order:
-        groups[key] = sorted(groups[key], key=lambda t: str(t["mac"]).lower())
-        rng.shuffle(groups[key])
+    for slot in order:
+        rng.shuffle(groups[slot])
     chosen: list[dict[str, Any]] = []
     while len(chosen) < amount and any(groups.values()):
-        for key in order:
-            if groups[key] and len(chosen) < amount:
-                chosen.append(groups[key].pop())
-    return chosen
+        for slot in order:
+            if groups[slot] and len(chosen) < amount:
+                chosen.append(groups[slot].pop())
+    used = len({linecard_of(t) for t in chosen})
+    if len(chosen) < amount and unplaced:
+        chosen.extend(rng.sample(unplaced, min(amount - len(chosen), len(unplaced))))
+    return chosen, used
 
 
 def sample_per_node(targets: list[dict[str, Any]], per_node: int, seed: str) -> list[dict[str, Any]]:

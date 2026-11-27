@@ -17,7 +17,7 @@ import pymysql.cursors
 from pypnm.api.routes.cm_reset.service import cm_reset_service
 from pypnm.api.routes.cm_snmp_write.service import CmWriteService
 
-from .collect import mac_clean, next_window_open, sample_per_node, sample_spread, spread_key, validate_window
+from .collect import mac_clean, next_window_open, sample_per_node, sample_spread, validate_window
 from .package import build_package
 
 logger = logging.getLogger(__name__)
@@ -363,12 +363,11 @@ class SignalQualityService(CmWriteService):
         reachable = sum(1 for t in targets.values() if str(t.get("ip") or "").strip())
 
         if scope_type == "cmts":
-            sampled = sample_spread(list(targets.values()), amount, public_id)
+            sampled, line_cards = sample_spread(list(targets.values()), amount, public_id)
             if not sampled:
                 raise ValueError("None of the online modems in this scope has an IP address")
             self._attach_topology_nodes(sampled)
-            sampling = {"modems_per_cmts": amount, "modems_available": reachable,
-                        "line_cards_planned": len({spread_key(t) for t in sampled})}
+            sampling = {"modems_per_cmts": amount, "modems_available": reachable, "line_cards_planned": line_cards}
         else:
             sampled = sample_per_node(list(targets.values()), per_node, public_id)
             if not sampled:

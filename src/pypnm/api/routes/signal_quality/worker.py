@@ -92,6 +92,7 @@ class SignalQualityWorker:
         self._total: asyncio.Semaphore | None = None
         self._captures: asyncio.Semaphore | None = None
         self._waiting: set[str] = set()
+        self._window_locks: dict[str, asyncio.Lock] = {}
 
     async def start_scheduler(self) -> None:
         if self._total is None:
@@ -146,40 +147,60 @@ class SignalQualityWorker:
                 logger.exception("Could not record failure of job %s", public_id)
         finally:
             self._waiting.discard(public_id)
+            self._window_locks.pop(public_id, None)
+
+    async def _window_open(self, job_id: int) -> bool | None:
+        """True when the job may run now, False outside its window, None when it was cancelled."""
+        flags = await asyncio.to_thread(svc.job_flags, job_id)
+        if not flags or flags.get("cancel_requested_at"):
+            return None
+        return bool(flags.get("override_window") or c.in_window(flags["window_start"], flags["window_end"]))
 
     async def _wait_for_window(self, public_id: str, job_id: int) -> bool:
-        """Block until the job may run. Returns False when the job was cancelled."""
-        while True:
-            flags = await asyncio.to_thread(svc.job_flags, job_id)
-            if not flags or flags.get("cancel_requested_at"):
-                return False
-            if flags.get("override_window") or c.in_window(flags["window_start"], flags["window_end"]):
-                if public_id in self._waiting:
-                    self._waiting.discard(public_id)
-                    await asyncio.to_thread(svc.set_status, public_id, "running")
-                return True
-            if public_id not in self._waiting:
-                self._waiting.add(public_id)
-                await asyncio.to_thread(svc.set_status, public_id, "waiting_window")
-            await asyncio.sleep(WINDOW_POLL_SECONDS)
+        """Block until the job may run. Returns False when the job was cancelled.
+
+        Must be called without holding any concurrency slot: a job that waits for its
+        window would otherwise starve every other job. One waiter per job polls; the
+        others queue behind it instead of all hitting the database.
+        """
+        lock = self._window_locks.setdefault(public_id, asyncio.Lock())
+        async with lock:
+            while True:
+                state = await self._window_open(job_id)
+                if state is None:
+                    return False
+                if state:
+                    if public_id in self._waiting:
+                        self._waiting.discard(public_id)
+                        await asyncio.to_thread(svc.set_status, public_id, "running")
+                    return True
+                if public_id not in self._waiting:
+                    self._waiting.add(public_id)
+                    await asyncio.to_thread(svc.set_status, public_id, "waiting_window")
+                await asyncio.sleep(WINDOW_POLL_SECONDS)
 
     async def _run_target(self, public_id: str, job_id: int, target: dict[str, Any],
                           node_semaphores: dict[str, asyncio.Semaphore]) -> None:
         node = target.get("fiber_node") or ""
         node_semaphore = node_semaphores.setdefault(node, asyncio.Semaphore(NODE_CONCURRENCY))
-        async with node_semaphore, self._total:  # type: ignore[union-attr]
-            try:
-                if not await self._wait_for_window(public_id, job_id):
+        try:
+            while True:
+                if not await self._wait_for_window(public_id, job_id):  # holds no slot while waiting
                     return
-                await asyncio.to_thread(svc.mark_target, target["id"], "running")
-                record, error = await self._collect(public_id, job_id, target)
-                await asyncio.to_thread(svc.write_record, public_id, record)
-                await asyncio.to_thread(svc.mark_target, target["id"], "failed" if error else "complete", error)
-            except Exception as exc:
-                logger.exception("Signal-quality target %s failed", target.get("mac"))
-                await asyncio.to_thread(svc.mark_target, target["id"], "failed", f"Collection error: {exc}")
-            finally:
-                await asyncio.to_thread(svc.refresh_counts, job_id)
+                async with node_semaphore, self._total:  # type: ignore[union-attr]
+                    if await self._window_open(job_id) is not True:
+                        continue  # the window closed (or the job was cancelled) while queued for a slot
+                    try:
+                        await asyncio.to_thread(svc.mark_target, target["id"], "running")
+                        record, error = await self._collect(public_id, job_id, target)
+                        await asyncio.to_thread(svc.write_record, public_id, record)
+                        await asyncio.to_thread(svc.mark_target, target["id"], "failed" if error else "complete", error)
+                    except Exception as exc:
+                        logger.exception("Signal-quality target %s failed", target.get("mac"))
+                        await asyncio.to_thread(svc.mark_target, target["id"], "failed", f"Collection error: {exc}")
+                    return
+        finally:
+            await asyncio.to_thread(svc.refresh_counts, job_id)
 
     # ── Per-modem collection ──────────────────────────────────────────────
     async def _walk(self, ip: str, oids: list[str], raw: list[str] | None = None,
