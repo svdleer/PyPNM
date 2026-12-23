@@ -2,8 +2,9 @@
 Casa Dynamic IUC (CASA-DYNAMIC-IUC-INFO-MIB) per-mini-slot upstream data.
 
 The tables exist only on Casa C100G (``...-CCAP1xx``) and virtual CCAP
-(``...-CCAPVxxx``) CMTS systems. Data is read from the CMTS through a
-``cmts_reachable`` agent; nothing talks to the CMTS directly.
+(``...-CCAPVxxx``) CMTS systems, and only where the feature is switched on.
+Data is read from the CMTS through a ``cmts_reachable`` agent; nothing talks to
+the CMTS directly.
 
   casaDynamicIucMerTable               1.3.6.1.4.1.20858.10.101.10.1.1
       INDEX { ifIndex, casaDynamicIucMiniSlot }
@@ -12,13 +13,18 @@ The tables exist only on Casa C100G (``...-CCAP1xx``) and virtual CCAP
       INDEX { ifIndex, casaDynamicIucId, casaDynamicIucMiniSlot }
       .1.2.2  ConfigBitLoad  .1.2.3  SchedProfActIuc  .1.2.4  ActBitLoad
       .1.2.5  FecStatsCfec   .1.2.6  FecStatsUfec     .1.2.7  FecStatsMer
+
+The bit-load columns are text on the wire, for example ``1024qam``.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
+import statistics
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
@@ -39,6 +45,11 @@ SCHED_COLUMNS = {
 }
 RAW_OCTET_COLUMNS = (2, 4)
 
+# DOCS-IF31-MIB docsIf31CmtsUsOfdmaChanEntry: channel edges, used for an approximate frequency axis.
+OFDMA_LOWER_EDGE = "1.3.6.1.4.1.4491.2.1.28.1.23.1.4"
+OFDMA_UPPER_EDGE = "1.3.6.1.4.1.4491.2.1.28.1.23.1.5"
+OFDMA_SPACING = "1.3.6.1.4.1.4491.2.1.28.1.23.1.6"
+
 MAX_ROWS_PER_OID = 30000
 OVERVIEW_ROWS = 3000
 SYS_DESCR = "1.3.6.1.2.1.1.1"
@@ -46,7 +57,8 @@ CASA_SUBTREE = "1.3.6.1.4.1.20858.10.101"
 CASA_DYNAMIC_IUC_SUBTREE = "1.3.6.1.4.1.20858.10.101.10"
 WALK_TIMEOUT_S = 4
 OVERALL_TIMEOUT_S = 90
-MIN_REFRESH_S = 4.0  # protect the CMTS from auto-refresh storms: reuse a result younger than this
+MIN_REFRESH_S = 4.0       # protect the CMTS from auto-refresh storms: reuse a result younger than this
+GEOMETRY_TTL_S = 600.0    # channel edges do not change between refreshes
 
 
 def is_supported_cmts(name: str | None) -> bool:
@@ -68,6 +80,35 @@ def _suffix(oid: str, prefix: str) -> list[int] | None:
         return [int(part) for part in text[len(prefix) + 1:].split(".")]
     except ValueError:
         return None
+
+
+_QAM = re.compile(r"^\s*(\d+)\s*-?\s*qam\s*$", re.IGNORECASE)
+_SIMPLE_BITS = {"bpsk": 1, "qpsk": 2}
+
+
+def decode_bitload(value: Any) -> tuple[str | None, int | None]:
+    """Casa reports bit loading as text (hex-encoded ASCII ``1024qam``) -> ('1024qam', 10 bits/symbol)."""
+    if value in (None, ""):
+        return None, None
+    text = str(value).strip()
+    if re.fullmatch(r"(?:[0-9a-fA-F]{2})+", text):
+        try:
+            decoded = bytes.fromhex(text).decode("ascii")
+            if decoded.isprintable():
+                text = decoded
+        except (ValueError, UnicodeDecodeError):
+            pass
+    label = text.strip().lower()
+    if not label:
+        return None, None
+    if label in _SIMPLE_BITS:
+        return label, _SIMPLE_BITS[label]
+    match = _QAM.match(label)
+    if match:
+        order = int(match.group(1))
+        if order >= 2 and (order & (order - 1)) == 0:
+            return f"{order}qam", int(math.log2(order))
+    return label, None
 
 
 def parse_mer(rows: list[dict[str, Any]], ifindex: int) -> dict[int, float]:
@@ -109,10 +150,76 @@ def parse_scheduler(columns: dict[int, list[dict[str, Any]]], ifindex: int) -> d
     return out
 
 
+def shape_channel(ifindex: int, description: str | None, mer: dict[int, float],
+                  scheduler: dict[int, dict[int, dict[str, Any]]],
+                  geometry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Aligned arrays (index = position in ``mini_slots``) so a graph can use them directly."""
+    slots = sorted(set(mer) | {ms for per_iuc in scheduler.values() for ms in per_iuc})
+    position = {ms: i for i, ms in enumerate(slots)}
+    count = len(slots)
+
+    iucs = []
+    for iuc_id, per_slot in sorted(scheduler.items()):
+        def column(field: str, _per_slot=per_slot) -> list[Any]:
+            return [(_per_slot.get(ms) or {}).get(field) for ms in slots]
+
+        config = [decode_bitload(v) for v in column("config_bitload")]
+        active = [decode_bitload(v) for v in column("act_bitload")]
+        changed = [bool(c[0] and a[0] and c[0] != a[0]) for c, a in zip(config, active)]
+        labels = [a[0] for a in active if a[0]]
+        iucs.append({
+            "iuc_id": iuc_id,
+            "config_mod": [c[0] for c in config],
+            "config_bits": [c[1] for c in config],
+            "act_mod": [a[0] for a in active],
+            "act_bits": [a[1] for a in active],
+            "act_iuc": column("act_iuc"),
+            "mer_db": column("mer"),
+            "cfec": column("cfec"),
+            "ufec": column("ufec"),
+            "changed": changed,
+            "changed_count": sum(changed),
+            "dominant_mod": Counter(labels).most_common(1)[0][0] if labels else None,
+        })
+
+    mer_values = [m for m in (mer.get(ms) for ms in slots) if m is not None]
+    summary: dict[str, Any] = {"mini_slots": count, "iucs": len(iucs)}
+    if mer_values:
+        worst = min((m, ms) for ms, m in mer.items())
+        summary.update({
+            "mer_min": min(mer_values), "mer_max": max(mer_values),
+            "mer_avg": round(statistics.fmean(mer_values), 1),
+            "mer_worst_mini_slot": worst[1],
+        })
+    summary["changed_mini_slots"] = sum(1 for i in range(count) if any(iuc["changed"][i] for iuc in iucs))
+    ufec_peak = [v for iuc in iucs for v in iuc["ufec"] if v is not None]
+    cfec_peak = [v for iuc in iucs for v in iuc["cfec"] if v is not None]
+    summary["ufec_max"] = max(ufec_peak) if ufec_peak else None
+    summary["cfec_max"] = max(cfec_peak) if cfec_peak else None
+
+    freq_mhz = None
+    if geometry and geometry.get("lower_hz") and geometry.get("upper_hz") and count:
+        lo, hi = float(geometry["lower_hz"]), float(geometry["upper_hz"])
+        if hi > lo:
+            width = (hi - lo) / count
+            freq_mhz = [round((lo + (position[ms] + 0.5) * width) / 1e6, 3) for ms in slots]
+
+    return {
+        "ifindex": ifindex,
+        "description": description,
+        "mini_slots": slots,
+        "mer_db": [mer.get(ms) for ms in slots],
+        "freq_mhz": freq_mhz,
+        "geometry": geometry,
+        "iucs": iucs,
+        "summary": summary,
+    }
+
+
 class DynamicIucService:
     def __init__(self) -> None:
         self._cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
-        self._lock = asyncio.Lock()
+        self._geometry: dict[tuple[str, int], tuple[float, dict[str, Any] | None]] = {}
 
     # ── modem / interface resolution ────────────────────────────────────────
     @staticmethod
@@ -178,6 +285,33 @@ class DynamicIucService:
             raise RuntimeError(str(result["error"]))
         return result.get("results") or {}, errors
 
+    async def _channel_geometry(self, cmts_ip: str, ifindex: int) -> dict[str, Any] | None:
+        """OFDMA channel edges (Hz) for an approximate frequency axis; None when the CMTS does not say."""
+        key = (cmts_ip, ifindex)
+        hit = self._geometry.get(key)
+        if hit and time.monotonic() - hit[0] < GEOMETRY_TTL_S:
+            return hit[1]
+        geometry: dict[str, Any] | None = None
+        try:
+            from pypnm.api.routes.pnm.us.ofdma.rxmer.service import CmtsUsOfdmaRxMerService
+            svc = CmtsUsOfdmaRxMerService(cmts_ip=cmts_ip, community=None, write_community=None)
+            try:
+                values = {}
+                for name, base in (("lower_hz", OFDMA_LOWER_EDGE), ("upper_hz", OFDMA_UPPER_EDGE), ("spacing_khz", OFDMA_SPACING)):
+                    raw = svc._parse_get_value(await svc._snmp_get(f"{base}.{ifindex}"))
+                    try:
+                        values[name] = int(str(raw).strip())
+                    except (TypeError, ValueError):
+                        values[name] = None
+            finally:
+                svc.close()
+            if values.get("lower_hz") and values.get("upper_hz") and values["upper_hz"] > values["lower_hz"]:
+                geometry = {**values, "width_hz": values["upper_hz"] - values["lower_hz"]}
+        except Exception as exc:
+            logger.debug("Dynamic IUC geometry unavailable for %s/%s: %s", cmts_ip, ifindex, exc)
+        self._geometry[key] = (time.monotonic(), geometry)
+        return geometry
+
     async def _table_overview(self, cmts_ip: str) -> dict[str, Any]:
         """Which ifIndexes carry data in the two tables (bounded sample), to explain an empty result."""
         sched_root = f"{SCHED_ENTRY}.7"
@@ -197,15 +331,13 @@ class DynamicIucService:
         mer_rows = results.get(MER_COLUMN) or []
         sched_rows = results.get(sched_root) or []
         # Is the CMTS answering at all, and does its Casa enterprise tree show up for this SNMP view?
-        reach: dict[str, Any] = {}
         try:
             probe, _ = await self._walk(cmts_ip, [SYS_DESCR, CASA_SUBTREE, CASA_DYNAMIC_IUC_SUBTREE], [], limit=8)
             descr = (probe.get(SYS_DESCR) or [{}])[0].get("value")
-            reach = {
+            reach: dict[str, Any] = {
                 "sys_descr": str(descr)[:200] if descr else None,
                 "casa_tree_rows_sampled": len(probe.get(CASA_SUBTREE) or []),
                 "dynamic_iuc_subtree_rows_sampled": len(probe.get(CASA_DYNAMIC_IUC_SUBTREE) or []),
-                "casa_tree_first_oids": [r.get("oid") for r in (probe.get(CASA_SUBTREE) or [])[:3]],
             }
         except Exception as exc:
             reach = {"error": str(exc)[:200]}
@@ -234,28 +366,25 @@ class DynamicIucService:
 
         mer = parse_mer(results.get(mer_oid) or [], ifindex)
         scheduler = parse_scheduler({col: results.get(oid) or [] for col, oid in sched_oids.items()}, ifindex)
-        data: dict[str, Any] = {
-            "ifindex": ifindex,
-            "description": channel.get("description"),
-            "mer": [{"mini_slot": ms, "mer_db": v} for ms, v in sorted(mer.items())],
-            "iucs": [
-                {"iuc_id": iuc, "mini_slots": [{"mini_slot": ms, **fields} for ms, fields in sorted(slots.items())]}
-                for iuc, slots in sorted(scheduler.items())
-            ],
+        has_data = bool(mer or scheduler)
+        geometry = await self._channel_geometry(cmts_ip, ifindex) if has_data else None
+        data = shape_channel(ifindex, channel.get("description"), mer, scheduler, geometry)
+        data.update({
+            "has_data": has_data,
             "row_counts": {"mer": len(results.get(mer_oid) or []),
                            **{SCHED_COLUMNS[col]: len(results.get(oid) or []) for col, oid in sched_oids.items()}},
             "walk_seconds": round(time.monotonic() - started, 2),
             "errors": errors,
             "cached": False,
-        }
-        if not data["mer"] and not data["iucs"]:
+        })
+        if not has_data:
             data["table_overview"] = await self._table_overview(cmts_ip)
+        self._cache[key] = (time.monotonic(), dict(data))
         if include_raw:
             data["raw_sample"] = {oid: (results.get(oid) or [])[:6] for oid in oids}
-        self._cache[key] = (time.monotonic(), {k: v for k, v in data.items() if k != "raw_sample"})
         return data
 
-    async def modem_snapshot(self, mac: str, include_raw: bool = False) -> dict[str, Any]:
+    async def modem_snapshot(self, mac: str, include_raw: bool = False, render: bool = False) -> dict[str, Any]:
         modem = await asyncio.to_thread(self.resolve_modem, mac)
         if not modem:
             return {"success": False, "status": 404, "error": "Modem not found in inventory"}
@@ -276,8 +405,8 @@ class DynamicIucService:
             except Exception as exc:  # one channel failing must not hide the others
                 logger.warning("Dynamic IUC read failed for %s ifIndex %s: %s", cmts, channel.get("ifindex"), exc)
                 out_channels.append({"ifindex": channel["ifindex"], "description": channel.get("description"),
-                                     "error": str(exc)[:200], "mer": [], "iucs": []})
-        return {
+                                     "error": str(exc)[:200], "has_data": False, "mini_slots": [], "mer_db": [], "iucs": []})
+        result = {
             "success": True,
             "mac_address": mac,
             "cmts": cmts,
@@ -287,6 +416,17 @@ class DynamicIucService:
             "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "channels": out_channels,
         }
+        if render:
+            from .plot import render_channel_png
+            for ch in out_channels:
+                if ch.get("has_data"):
+                    try:
+                        ch["plot_png_base64"] = await asyncio.to_thread(
+                            render_channel_png, ch, {"cmts": cmts, "mac": mac, "fetched_at": result["fetched_at"]})
+                    except Exception as exc:
+                        logger.warning("Dynamic IUC plot failed: %s", exc)
+                        ch["plot_error"] = str(exc)[:160]
+        return result
 
 
 dynamic_iuc_service = DynamicIucService()
