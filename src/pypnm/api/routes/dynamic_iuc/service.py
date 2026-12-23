@@ -41,6 +41,9 @@ RAW_OCTET_COLUMNS = (2, 4)
 
 MAX_ROWS_PER_OID = 30000
 OVERVIEW_ROWS = 3000
+SYS_DESCR = "1.3.6.1.2.1.1.1"
+CASA_SUBTREE = "1.3.6.1.4.1.20858.10.101"
+CASA_DYNAMIC_IUC_SUBTREE = "1.3.6.1.4.1.20858.10.101.10"
 WALK_TIMEOUT_S = 4
 OVERALL_TIMEOUT_S = 90
 MIN_REFRESH_S = 4.0  # protect the CMTS from auto-refresh storms: reuse a result younger than this
@@ -193,7 +196,21 @@ class DynamicIucService:
 
         mer_rows = results.get(MER_COLUMN) or []
         sched_rows = results.get(sched_root) or []
+        # Is the CMTS answering at all, and does its Casa enterprise tree show up for this SNMP view?
+        reach: dict[str, Any] = {}
+        try:
+            probe, _ = await self._walk(cmts_ip, [SYS_DESCR, CASA_SUBTREE, CASA_DYNAMIC_IUC_SUBTREE], [], limit=8)
+            descr = (probe.get(SYS_DESCR) or [{}])[0].get("value")
+            reach = {
+                "sys_descr": str(descr)[:200] if descr else None,
+                "casa_tree_rows_sampled": len(probe.get(CASA_SUBTREE) or []),
+                "dynamic_iuc_subtree_rows_sampled": len(probe.get(CASA_DYNAMIC_IUC_SUBTREE) or []),
+                "casa_tree_first_oids": [r.get("oid") for r in (probe.get(CASA_SUBTREE) or [])[:3]],
+            }
+        except Exception as exc:
+            reach = {"error": str(exc)[:200]}
         return {
+            "reachability": reach,
             "mer_ifindexes": index_counts(mer_rows, MER_COLUMN),
             "scheduler_ifindexes": index_counts(sched_rows, sched_root),
             "sampled_rows": {"mer": len(mer_rows), "scheduler": len(sched_rows)},
