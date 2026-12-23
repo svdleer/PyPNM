@@ -486,11 +486,10 @@ _PARTIAL_REASON = {
     11: 'CMTS initiated',
 }
 
-# Main modulation codes (docsIf31CmtsDsOfdmSubcarrierStatusMainModulation)
+# DsOfdmModulationType (DOCS-IF31-MIB), used by docsIf31CmtsDsOfdmSubcarrierStatusMainModulation
 _MODULATION_CODE = {
-    0: 'unknown', 1: 'zeroValued', 2: 'qam16', 3: 'qam32', 4: 'qam64',
-    5: 'qam128', 6: 'qam256', 7: 'qam512', 8: 'qam1024', 9: 'qam2048',
-    10: 'qam4096', 11: 'qam8192', 12: 'qam16384',
+    1: 'other', 2: 'zeroValued', 3: 'qpsk', 4: 'qam16', 5: 'qam64', 6: 'qam128', 7: 'qam256',
+    8: 'qam512', 9: 'qam1024', 10: 'qam2048', 11: 'qam4096', 12: 'qam8192', 13: 'qam16384',
 }
 
 
@@ -717,18 +716,24 @@ def parse_ofdm_stats_raw(
         })
 
     # ── 5. DS subcarrier status (main modulation per range) ──
-    #    OID: 1.3.6.1.4.1.4491.2.1.28.1.21.1.3.{ifIndex}.{rangeIndex}
-    subcarrier_base = '1.3.6.1.4.1.4491.2.1.28.1.21.1.3'
-    subcarrier_map = {}  # {ifIndex: {rangeIndex: code}}
+    #    docsIf31CmtsDsOfdmSubcarrierStatusTable, index = ifIndex . profileId . startSubcarrierId
+    #    column 2 = end id, column 3 = main modulation
+    subcarrier_base = '1.3.6.1.4.1.4491.2.1.28.1.21.1'
+    subcarrier_map = {}  # {ifIndex: {(profileId, startId): {'end': int|None, 'code': int|None}}}
     for e in _extract_result_entries(ds_subcarrier_result):
-        oid = e.get('oid', '')
-        if oid.startswith(subcarrier_base + '.'):
-            parts = oid[len(subcarrier_base) + 1:].split('.')
-            if len(parts) == 2:
-                try:
-                    subcarrier_map.setdefault(int(parts[0]), {})[int(parts[1])] = int(e.get('value') or 0)
-                except (ValueError, TypeError):
-                    pass
+        oid = str(e.get('oid', '')).lstrip('.')
+        if not oid.startswith(subcarrier_base + '.'):
+            continue
+        parts = oid[len(subcarrier_base) + 1:].split('.')
+        if len(parts) != 4 or parts[0] not in ('2', '3'):
+            continue
+        try:
+            col, ifidx, pid, start = (int(x) for x in parts)
+            value = int(e.get('value') or 0)
+        except (ValueError, TypeError):
+            continue
+        row = subcarrier_map.setdefault(ifidx, {}).setdefault((pid, start), {'end': None, 'code': None})
+        row['end' if col == 2 else 'code'] = value
 
     ds_subcarrier = []
     all_ds_ifindices = sorted(subcarrier_map.keys())
@@ -738,10 +743,16 @@ def parse_ofdm_stats_raw(
         selected_ds_ifindices = all_ds_ifindices[:n_ds_ch] if n_ds_ch else all_ds_ifindices
     for ifidx in selected_ds_ifindices:
         ranges = []
-        for ridx in sorted(subcarrier_map[ifidx].keys()):
-            code = subcarrier_map[ifidx][ridx]
+        for (pid, start) in sorted(subcarrier_map[ifidx].keys()):
+            row = subcarrier_map[ifidx][(pid, start)]
+            code = row['code']
+            if code is None:
+                continue
             ranges.append({
-                'range_index':     ridx,
+                'profile_id':      pid,
+                'range_index':     start,
+                'start':           start,
+                'end':             row['end'],
                 'modulation_code': code,
                 'modulation':      _MODULATION_CODE.get(code, f'code {code}'),
             })
