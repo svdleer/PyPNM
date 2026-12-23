@@ -68,6 +68,13 @@ def render_channel_png(channel: dict[str, Any], meta: dict[str, Any] | None = No
         worst = int(np.nanargmin(mer))
         ax.scatter([slots[worst]], [mer[worst]], color="#c44536", zorder=5, s=36,
                    label=f"worst {mer[worst]:.1f} dB @ slot {int(slots[worst])}")
+    if np.isfinite(mer).any():
+        lo, hi = float(np.nanmin(mer)), float(np.nanmax(mer))
+        if hi - lo < 3:   # no impairment: show it as such instead of magnifying the noise
+            ax.set_ylim(lo - 6, hi + 6)
+            ax.text(0.5, 0.86, f"No impairment visible: MER stays within {lo:.1f}–{hi:.1f} dB",
+                    transform=ax.transAxes, ha="center", va="center", fontsize=10, color="#146c43",
+                    bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="#198754", alpha=0.95))
     ax.set_ylabel("MER (dB)", color=INK)
     ax.set_title("Upstream MER per mini-slot", loc="left", fontsize=11, color=INK, fontweight="bold", pad=34)
     ax.legend(loc="lower right", fontsize=8, frameon=False, ncol=3)
@@ -125,9 +132,9 @@ def render_channel_png(channel: dict[str, Any], meta: dict[str, Any] | None = No
         cb3.ax.tick_params(labelsize=7)
         cb3.set_label("Δ bits", fontsize=7)
         if not np.nansum(np.abs(delta)):
-            ax3.text(0.5, 0.5, "active bit loading equals the configured profile on every mini-slot",
-                     transform=ax3.transAxes, ha="center", va="center", fontsize=10, color=INK,
-                     bbox=dict(boxstyle="round,pad=0.4", fc="white", ec=GRID, alpha=0.9))
+            ax3.text(0.5, 0.5, "No dynamic changes: active bit loading equals the configured profile on every mini-slot",
+                     transform=ax3.transAxes, ha="center", va="center", fontsize=10, color="#146c43",
+                     bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="#198754", alpha=0.95))
 
         # 4) FEC ------------------------------------------------------------------
         ax4 = fig.add_subplot(gs[3, 0], sharex=ax)
@@ -149,9 +156,10 @@ def render_channel_png(channel: dict[str, Any], meta: dict[str, Any] | None = No
         if any_fec:
             ax4.legend(fontsize=7, frameon=False, ncol=4, loc="upper right")
         else:
-            ax4.text(0.5, 0.5, "corrected and uncorrected FEC rates are 0.0 on every mini-slot",
-                     transform=ax4.transAxes, ha="center", va="center", fontsize=10, color=INK,
-                     bbox=dict(boxstyle="round,pad=0.4", fc="white", ec=GRID, alpha=0.9))
+            ax4.text(0.5, 0.5, "No FEC errors: corrected and uncorrected rates are 0.0 on every mini-slot",
+                     transform=ax4.transAxes, ha="center", va="center", fontsize=10, color="#146c43",
+                     bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="#198754", alpha=0.95))
+            ax4.set_ylim(-0.1, 1.0)
         fig.add_subplot(gs[3, 1]).axis("off")
 
     stats = []

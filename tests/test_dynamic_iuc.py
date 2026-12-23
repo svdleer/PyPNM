@@ -190,3 +190,16 @@ def test_refresh_burst_is_served_from_cache(monkeypatch):
     again = asyncio.run(service.read_channel("10.0.0.3", channel))
     assert len(calls) == 1 and again["cached"] is True
     assert svc.MIN_REFRESH_S > 0
+
+
+def test_plot_renders_a_channel_without_any_impairment():
+    """Flat MER, no dynamic changes, no FEC errors: the render explains it instead of showing empty panels."""
+    ah = lambda text: text.encode().hex()  # noqa: E731
+    mer = {i: 44.0 + (i % 3) * 0.1 for i in range(40)}
+    sched = {9: {i: {"config_bitload": ah("1024qam"), "act_iuc": 9, "act_bitload": ah("1024qam"),
+                     "cfec": 0.0, "ufec": 0.0, "mer": 53.7} for i in range(40)}}
+    ch = shape_channel(IFX, "flat", mer, sched, {"lower_hz": 10_000_000, "upper_hz": 40_000_000})
+    assert ch["summary"]["changed_mini_slots"] == 0 and ch["summary"]["ufec_max"] == 0.0
+    from pypnm.api.routes.dynamic_iuc.plot import render_channel_png
+    png = base64.b64decode(render_channel_png(ch, {"cmts": "X-CCAPV001", "mac": "aa", "fetched_at": "now"}))
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 20_000
