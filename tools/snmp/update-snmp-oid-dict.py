@@ -12,8 +12,8 @@ from datetime import datetime
 from typing import Dict
 import tempfile
 
-# Adjusted relative paths (script lives in 'tools/')
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Script lives in 'tools/snmp/', so the repository root is two levels up.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MIB_DIR = PROJECT_ROOT / "mibs"
 OUTPUT_FILE = PROJECT_ROOT / "src/pypnm/snmp/compiled_oids.py"
 

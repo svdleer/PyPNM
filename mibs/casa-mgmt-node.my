@@ -1,0 +1,32 @@
+CASA-MGMT-NODE-MIB DEFINITIONS ::= BEGIN
+
+    IMPORTS
+        casa, casaMgmt
+            FROM CASA-MIB
+
+        MODULE-IDENTITY
+            FROM SNMPv2-SMI;
+
+    casaMgmtNodeMib MODULE-IDENTITY
+        LAST-UPDATED "201601050000Z" -- Jan. 5, 2016
+        ORGANIZATION "CASA SYSTEMS INC"
+        CONTACT-INFO
+                     "CASA SYSTEMS INC.
+                     10 OLD RIVER ROAD 
+                     ANDOVER, MA 
+                     U.S.A.      
+                     Phone:  +1 978 688 6706  
+                     E-mail: support@casa-systems.com"
+        DESCRIPTION
+            "Casa Systems' Management Node Definition"
+        ::= { casa 3  }
+
+    casaSystemObject OBJECT IDENTIFIER ::= { casaMgmt 100 }    
+    casaDocsisObject OBJECT IDENTIFIER ::= { casaMgmt 101 }    
+    casaRoutingObject OBJECT IDENTIFIER ::= { casaMgmt 102 }  
+    casaVideoObject OBJECT IDENTIFIER ::= { casaMgmt 103 }     
+    casaWirelessObject OBJECT IDENTIFIER ::= { casaMgmt 104 }  
+    casaCVGObject OBJECT IDENTIFIER ::= { casaMgmt 200 }
+    casaCVCObject OBJECT IDENTIFIER ::= { casaMgmt 201 }
+
+END

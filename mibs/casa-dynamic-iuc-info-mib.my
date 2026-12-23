@@ -1,0 +1,225 @@
+--
+-- casa-dynamic-iuc-info-mib.my
+--
+
+CASA-DYNAMIC-IUC-INFO-MIB DEFINITIONS ::= BEGIN
+	IMPORTS
+		OBJECT-TYPE
+			FROM SNMPv2-SMI
+		ifIndex
+			FROM IF-MIB
+		TenthdB
+			FROM DOCS-IF-MIB        -- RFC 4546
+		casaDocsisObject
+			FROM CASA-MGMT-NODE-MIB;
+	
+    --1.3.6.1.4.1.20858.10.101.10
+	casaDynamicIucInfoMib MODULE-IDENTITY
+		LAST-UPDATED "202005131314Z" --2020.05.13 13:14
+		ORGANIZATION
+			"Casa Systems Inc."
+		CONTACT-INFO
+			"CASA SYSTEMS INC.
+			100 Old River Road 
+			Andover, MA 01810
+			USA
+			
+			Tel: +1 978-688-6706
+			e-mail: support@casa-systems.com"
+		DESCRIPTION 
+				"CASA DYNAMIC IUC INFORMATION MIB"
+		REVISION "202005131314Z"
+		DESCRIPTION
+			"Initial version."
+		::= { casaDocsisObject 10 }
+
+	TenthFecRate ::= TEXTUAL-CONVENTION
+		DISPLAY-HINT "d-1"
+		STATUS       current
+		DESCRIPTION
+		"This data type represents rate value.
+		for example, 5.1 will be represented as 51."
+	SYNTAX       Unsigned32
+
+	--1.3.6.1.4.1.20858.10.101.10.1
+    casaDynamicIucInfoObjects OBJECT IDENTIFIER ::= { casaDynamicIucInfoMib 1 }
+	
+	--1.3.6.1.4.1.20858.10.101.10.1.1
+	casaDynamicIucMerTable OBJECT-TYPE
+		SYNTAX SEQUENCE OF CasaDynamicIucMerEntry
+		MAX-ACCESS  not-accessible
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc mer information table."
+		::= { casaDynamicIucInfoObjects 1 }
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.1.1
+	casaDynamicIucMerEntry OBJECT-TYPE
+		SYNTAX CasaDynamicIucMerEntry
+		MAX-ACCESS  not-accessible
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc mer information entry."
+		INDEX { ifIndex, casaDynamicIucMiniSlot }
+		::= { casaDynamicIucMerTable 1 }
+		
+	CasaDynamicIucMerEntry ::=
+		SEQUENCE {
+			casaDynamicIucMiniSlot Unsigned32,
+			casaDynamicIucMer TenthdB
+		}
+	
+	--1.3.6.1.4.1.20858.10.101.10.1.1.1.1
+	casaDynamicIucMiniSlot OBJECT-TYPE
+		SYNTAX 		Unsigned32
+		MAX-ACCESS  not-accessible
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc mer mini slot."
+		::= { casaDynamicIucMerEntry 1 }
+	
+	--1.3.6.1.4.1.20858.10.101.10.1.1.1.2
+	casaDynamicIucMer OBJECT-TYPE
+		SYNTAX 		TenthdB
+		MAX-ACCESS  read-only
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc mer value per mini slot."
+		::= { casaDynamicIucMerEntry 2 }
+	
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2
+	casaDynamicIucSchedulerProfileTable OBJECT-TYPE
+		SYNTAX SEQUENCE OF CasaDynamicIucSchedulerProfileEntry
+		MAX-ACCESS  not-accessible
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile information table."
+		::= { casaDynamicIucInfoObjects 2 }
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1
+	casaDynamicIucSchedulerProfileEntry OBJECT-TYPE
+		SYNTAX CasaDynamicIucSchedulerProfileEntry
+		MAX-ACCESS  not-accessible
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile information entry."
+		INDEX { ifIndex, casaDynamicIucId, casaDynamicIucMiniSlot}
+		::= { casaDynamicIucSchedulerProfileTable 1 }
+		
+	CasaDynamicIucSchedulerProfileEntry ::=
+		SEQUENCE {
+			casaDynamicIucId Unsigned32,
+			casaDynamicIucConfigBitLoad OCTET STRING,
+			casaDynamicIucSchedProfActIuc Unsigned32,
+			casaDynamicIucSchedProfActBitLoad OCTET STRING,
+			casaDynamicIucFecStatsCfec TenthFecRate,
+			casaDynamicIucFecStatsUfec TenthFecRate,
+			casaDynamicIucFecStatsMer TenthdB
+		}
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1.1
+	casaDynamicIucId OBJECT-TYPE
+		SYNTAX 	    Unsigned32	
+		MAX-ACCESS  not-accessible
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc id."
+		::= { casaDynamicIucSchedulerProfileEntry 1 }
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1.2
+	casaDynamicIucConfigBitLoad OBJECT-TYPE
+		SYNTAX 		OCTET STRING
+		MAX-ACCESS  read-only
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile scheduler profile config-bitload."
+		::= { casaDynamicIucSchedulerProfileEntry 2 }
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1.3
+	casaDynamicIucSchedProfActIuc OBJECT-TYPE
+		SYNTAX 		Unsigned32
+		MAX-ACCESS  read-only
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile sched-prof act-iuc."
+		::= { casaDynamicIucSchedulerProfileEntry 3 }
+	
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1.4
+	casaDynamicIucSchedProfActBitLoad OBJECT-TYPE
+		SYNTAX 		OCTET STRING
+		MAX-ACCESS  read-only
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile sched-prof act-bitload."
+		::= { casaDynamicIucSchedulerProfileEntry 4 }
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1.5
+	casaDynamicIucFecStatsCfec OBJECT-TYPE
+		SYNTAX 		TenthFecRate
+		MAX-ACCESS  read-only
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile fec-stats cfec."
+		::= { casaDynamicIucSchedulerProfileEntry 5 }
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1.6
+	casaDynamicIucFecStatsUfec OBJECT-TYPE
+		SYNTAX 		TenthFecRate
+		MAX-ACCESS  read-only
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile fec-stats ufec."
+		::= { casaDynamicIucSchedulerProfileEntry 6 }
+		
+	--1.3.6.1.4.1.20858.10.101.10.1.2.1.7
+	casaDynamicIucFecStatsMer OBJECT-TYPE
+		SYNTAX 		TenthdB
+		MAX-ACCESS  read-only
+		STATUS      current
+		DESCRIPTION
+			"casa dynamic iuc scheduler profile fec-stats mer."
+		::= { casaDynamicIucSchedulerProfileEntry 7}
+	
+		
+    --1.3.6.1.4.1.20858.10.101.10.2 is reserved for casaDynamicIucInfoNotificationObject
+    --1.3.6.1.4.1.20858.10.101.10.3 is reserved for casaDynamicIucInfoNotification
+	
+	casaDynamicIucInfoConformance OBJECT IDENTIFIER ::= { casaDynamicIucInfoMib 4 }
+	
+	--1.3.6.1.4.1.20858.10.101.10.4.1 
+	casaDynamicIucInfoCompliances OBJECT IDENTIFIER ::= { casaDynamicIucInfoConformance 1 }
+	--1.3.6.1.4.1.20858.10.101.10.4.2 
+	casaDynamicIucInfoGroups OBJECT IDENTIFIER ::= { casaDynamicIucInfoConformance 2 }
+	
+	--1.3.6.1.4.1.20858.10.101.10.4.1.1
+	casaDynamicIucInfoCompliance MODULE-COMPLIANCE
+		STATUS	current
+		DESCRIPTION
+			"The compliance statement for devices that implement the MIB."
+		MODULE -- this MODULE
+		MANDATORY-GROUPS {
+			casaDynamicIucInfoGroup
+		}
+		::= { casaDynamicIucInfoCompliances 1 }
+
+
+	--1.3.6.1.4.1.20858.10.101.10.4.2.1
+	casaDynamicIucInfoGroup OBJECT-GROUP
+		OBJECTS {
+			casaDynamicIucMer,
+			casaDynamicIucConfigBitLoad,
+			casaDynamicIucSchedProfActIuc,
+			casaDynamicIucSchedProfActBitLoad,
+			casaDynamicIucFecStatsCfec,
+			casaDynamicIucFecStatsUfec,
+			casaDynamicIucFecStatsMer
+		}
+		STATUS	current
+		DESCRIPTION 
+			"Group of objects implemented in the CMTS."
+		::= { casaDynamicIucInfoGroups 1 }	
+		
+END
+
+
