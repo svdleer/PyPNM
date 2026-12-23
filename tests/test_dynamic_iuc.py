@@ -82,7 +82,7 @@ def test_snapshot_reads_each_channel_and_survives_one_failure(monkeypatch):
     async def channels(self, m):
         return [{"ifindex": 1, "description": "a"}, {"ifindex": 2, "description": "b"}]
 
-    async def walk(cmts_ip, oids, raw):
+    async def walk(cmts_ip, oids, raw, **kw):
         if f"{MER_COLUMN}.2" in oids:
             raise RuntimeError("agent timeout")
         return {f"{MER_COLUMN}.1": [{"oid": f"{MER_COLUMN}.1.7", "value": 400}]}, {}
@@ -100,7 +100,7 @@ def test_refresh_burst_is_served_from_cache(monkeypatch):
     service = DynamicIucService()
     calls = []
 
-    async def walk(cmts_ip, oids, raw):
+    async def walk(cmts_ip, oids, raw, **kw):
         calls.append(1)
         return {}, {}
 

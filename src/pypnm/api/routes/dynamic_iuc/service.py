@@ -40,6 +40,7 @@ SCHED_COLUMNS = {
 RAW_OCTET_COLUMNS = (2, 4)
 
 MAX_ROWS_PER_OID = 30000
+OVERVIEW_ROWS = 3000
 WALK_TIMEOUT_S = 4
 OVERALL_TIMEOUT_S = 90
 MIN_REFRESH_S = 4.0  # protect the CMTS from auto-refresh storms: reuse a result younger than this
@@ -139,7 +140,8 @@ class DynamicIucService:
 
     # ── SNMP via cmts agent ─────────────────────────────────────────────────
     @staticmethod
-    async def _walk(cmts_ip: str, oids: list[str], raw: list[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    async def _walk(cmts_ip: str, oids: list[str], raw: list[str],
+                    limit: int = MAX_ROWS_PER_OID) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
         from pypnm.api.agent.manager import get_agent_manager
 
         manager = get_agent_manager()
@@ -154,7 +156,7 @@ class DynamicIucService:
             "target_role": "cmts",
             "timeout": WALK_TIMEOUT_S,
             "max_repetitions": 50,
-            "limit": MAX_ROWS_PER_OID,
+            "limit": limit,
             "overall_timeout": OVERALL_TIMEOUT_S,
             "raw_octet_oids": raw,
         }
@@ -172,6 +174,32 @@ class DynamicIucService:
         if result.get("success") is False and not errors and result.get("error"):
             raise RuntimeError(str(result["error"]))
         return result.get("results") or {}, errors
+
+    async def _table_overview(self, cmts_ip: str) -> dict[str, Any]:
+        """Which ifIndexes carry data in the two tables (bounded sample), to explain an empty result."""
+        sched_root = f"{SCHED_ENTRY}.7"
+        try:
+            results, errors = await self._walk(cmts_ip, [MER_COLUMN, sched_root], [], limit=OVERVIEW_ROWS)
+        except Exception as exc:
+            return {"error": str(exc)[:200]}
+
+        def index_counts(rows: list[dict[str, Any]], prefix: str) -> dict[str, int]:
+            counts: dict[int, int] = {}
+            for row in rows or []:
+                idx = _suffix(row.get("oid", ""), prefix)
+                if idx:
+                    counts[idx[0]] = counts.get(idx[0], 0) + 1
+            return {str(k): counts[k] for k in sorted(counts)}
+
+        mer_rows = results.get(MER_COLUMN) or []
+        sched_rows = results.get(sched_root) or []
+        return {
+            "mer_ifindexes": index_counts(mer_rows, MER_COLUMN),
+            "scheduler_ifindexes": index_counts(sched_rows, sched_root),
+            "sampled_rows": {"mer": len(mer_rows), "scheduler": len(sched_rows)},
+            "truncated": len(mer_rows) >= OVERVIEW_ROWS or len(sched_rows) >= OVERVIEW_ROWS,
+            "errors": errors,
+        }
 
     async def read_channel(self, cmts_ip: str, channel: dict[str, Any], include_raw: bool = False) -> dict[str, Any]:
         ifindex = int(channel["ifindex"])
@@ -203,6 +231,8 @@ class DynamicIucService:
             "errors": errors,
             "cached": False,
         }
+        if not data["mer"] and not data["iucs"]:
+            data["table_overview"] = await self._table_overview(cmts_ip)
         if include_raw:
             data["raw_sample"] = {oid: (results.get(oid) or [])[:6] for oid in oids}
         self._cache[key] = (time.monotonic(), {k: v for k, v in data.items() if k != "raw_sample"})
