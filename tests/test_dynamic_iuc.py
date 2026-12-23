@@ -96,13 +96,29 @@ def test_snapshot_reads_each_channel_and_survives_one_failure(monkeypatch):
     assert "error" in second and second["mer"] == []
 
 
+def test_empty_channel_reports_which_ifindexes_have_data(monkeypatch):
+    service = DynamicIucService()
+
+    async def walk(cmts_ip, oids, raw, **kw):
+        if MER_COLUMN in oids:  # overview walk (table roots)
+            return {MER_COLUMN: [{"oid": f"{MER_COLUMN}.77.1", "value": 1}, {"oid": f"{MER_COLUMN}.77.2", "value": 2},
+                                 {"oid": f"{MER_COLUMN}.88.1", "value": 3}],
+                    f"{SCHED_ENTRY}.7": []}, {}
+        return {}, {}
+
+    monkeypatch.setattr(DynamicIucService, "_walk", staticmethod(walk))
+    data = asyncio.run(service.read_channel("10.0.0.9", {"ifindex": 5, "description": None}))
+    assert data["mer"] == [] and data["iucs"] == []
+    assert data["table_overview"]["mer_ifindexes"] == {"77": 2, "88": 1}
+
+
 def test_refresh_burst_is_served_from_cache(monkeypatch):
     service = DynamicIucService()
     calls = []
 
     async def walk(cmts_ip, oids, raw, **kw):
         calls.append(1)
-        return {}, {}
+        return {f"{MER_COLUMN}.5": [{"oid": f"{MER_COLUMN}.5.1", "value": 300}]}, {}
 
     monkeypatch.setattr(DynamicIucService, "_walk", staticmethod(walk))
     channel = {"ifindex": 5, "description": None}
