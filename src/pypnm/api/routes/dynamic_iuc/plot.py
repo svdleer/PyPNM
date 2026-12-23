@@ -99,7 +99,7 @@ def render_channel_png(channel: dict[str, Any], meta: dict[str, Any] | None = No
                         vmin=max(1, vmin - 0.5), vmax=vmax + 0.5, interpolation="nearest")
         ax2.set_yticks(range(len(iucs)))
         ax2.set_yticklabels(labels, fontsize=8)
-        ax2.set_title("Active modulation (bits/symbol) per IUC and mini-slot", loc="left", fontsize=11,
+        ax2.set_title("Active modulation (bits/symbol) per IUC and mini-slot (white = not reported by the CMTS)", loc="left", fontsize=11,
                       color=INK, fontweight="bold")
         cax = fig.add_subplot(gs[1, 1])
         cb = fig.colorbar(im, cax=cax)

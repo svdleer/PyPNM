@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from .service import dynamic_iuc_service as service
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/dynamic-iuc", tags=["Casa dynamic IUC"])
+router = APIRouter(prefix="/api/admin/dynamic-iuc", tags=["Casa dynamic IUC"])
 
 
 class DynamicIucRequest(BaseModel):
