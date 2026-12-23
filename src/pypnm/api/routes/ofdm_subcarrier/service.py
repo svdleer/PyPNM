@@ -59,6 +59,17 @@ def _suffix(oid: str, prefix: str) -> list[int] | None:
         return None
 
 
+def spacing_khz(value: Any) -> int | None:
+    """docsIf31CmtsDsOfdmChanSubcarrierSpacing is kHz on most CMTS, but the E6000 answers in Hz (50000)."""
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return None
+    if v <= 0:
+        return None
+    return v // 1000 if v >= 1000 else v
+
+
 def _truth(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true", "true(1)"}
 
@@ -94,25 +105,54 @@ def parse_ranges(columns: dict[int, list[dict[str, Any]]], ifindex: int) -> dict
     return out
 
 
+def clip_ranges(ranges: list[dict[str, Any]], band: tuple[int, int] | None) -> tuple[list[dict[str, Any]], list[dict[str, int]]]:
+    """Clip ranges to the channel's active band; return (ranges, gaps).
+
+    Some CMTS list ranges over the whole FFT (Casa: 0-4095) and some leave single subcarriers out between
+    ranges (cBR-8: pilots/exclusions). ``gaps`` are the subcarriers inside the band that no range covers.
+    """
+    clipped: list[dict[str, Any]] = []
+    for r in ranges:
+        start, end = r["start"], r["end"]
+        if band:
+            start, end = max(start, band[0]), min(end, band[1])
+        if end < start:
+            continue
+        phase = (r.get("phase", 0) + (start - r["start"])) % 2
+        clipped.append({**r, "start": start, "end": end, "count": end - start + 1, "phase": phase})
+    gaps: list[dict[str, int]] = []
+    if band:
+        cursor = band[0]
+        for r in sorted(clipped, key=lambda x: x["start"]):
+            if r["start"] > cursor:
+                gaps.append({"start": cursor, "end": r["start"] - 1, "count": r["start"] - cursor})
+            cursor = max(cursor, r["end"] + 1)
+        if cursor <= band[1]:
+            gaps.append({"start": cursor, "end": band[1], "count": band[1] - cursor + 1})
+    return clipped, gaps
+
+
 def expand_bits(ranges: list[dict[str, Any]]) -> dict[int, int]:
     """{subcarrier id: bits/symbol}. With skip modulation the main/skip orders alternate within the range."""
     bits: dict[int, int] = {}
     for r in ranges:
+        phase = r.get("phase", 0)
         for i, sc in enumerate(range(r["start"], r["end"] + 1)):
-            value = r["skip_bits"] if (r["skip"] and i % 2 == 1) else r["main_bits"]
+            value = r["skip_bits"] if (r["skip"] and (i + phase) % 2 == 1) else r["main_bits"]
             if value is not None:
                 bits[sc] = value
     return bits
 
 
-def profile_stats(ranges: list[dict[str, Any]]) -> dict[str, Any]:
+def profile_stats(ranges: list[dict[str, Any]], gaps: list[dict[str, int]] | None = None) -> dict[str, Any]:
     bits = expand_bits(ranges)
     values = list(bits.values())
     active = [v for v in values if v > 0]
     mix = Counter()
     for r in ranges:
+        phase = r.get("phase", 0)
         for i in range(r["count"]):
-            label = r["skip_mod"] if (r["skip"] and i % 2 == 1) else r["main"]
+            label = r["skip_mod"] if (r["skip"] and (i + phase) % 2 == 1) else r["main"]
             if label:
                 mix[label] += 1
     total = sum(mix.values())
@@ -120,6 +160,7 @@ def profile_stats(ranges: list[dict[str, Any]]) -> dict[str, Any]:
         "subcarriers": len(values),
         "active_subcarriers": len(active),
         "zero_bit_subcarriers": len(values) - len(active),
+        "unlisted_subcarriers": sum(g["count"] for g in (gaps or [])),
         "bits_per_symbol": sum(values),
         "avg_bits": round(sum(active) / len(active), 2) if active else None,
         "min_bits": min(active) if active else None,
@@ -219,6 +260,7 @@ class OfdmSubcarrierService:
                         values[name] = None
             finally:
                 svc.close()
+            values["spacing_khz"] = spacing_khz(values.get("spacing_khz"))
             if values.get("zero_hz") is not None and values.get("spacing_khz"):
                 geometry = values
         except Exception as exc:
@@ -252,13 +294,18 @@ class OfdmSubcarrierService:
 
         has_data = bool(ranges)
         geometry = await self._channel_geometry(cmts_ip, ifindex)
+        band = (geometry["first_active"], geometry["last_active"]) if geometry and \
+            geometry.get("first_active") is not None and geometry.get("last_active") is not None else None
         profiles = []
         for profile_id, rng in sorted(ranges.items()):
             speed = speeds.get(profile_id)
+            clipped, gaps = clip_ranges(rng, band)
             profiles.append({
                 "profile_id": profile_id,
-                "ranges": rng,
-                "stats": profile_stats(rng),
+                "ranges": clipped,
+                "gaps": gaps,
+                "raw_range_count": len(rng),
+                "stats": profile_stats(clipped, gaps),
                 "full_channel_speed_bps": int(speed) if str(speed).lstrip("-").isdigit() else None,
                 "assigned_cms": int(cms[profile_id]) if str(cms.get(profile_id, "")).isdigit() else None,
             })
@@ -271,7 +318,8 @@ class OfdmSubcarrierService:
         data["modem_profiles"] = channel.get("modem_profiles", [])
         return data
 
-    async def modem_snapshot(self, mac: str, render: bool = False) -> dict[str, Any]:
+    async def modem_snapshot(self, mac: str, render: bool = False,
+                             current_profiles: dict[int, int] | None = None) -> dict[str, Any]:
         modem = await asyncio.to_thread(self.resolve_modem, mac)
         if not modem:
             return {"success": False, "status": 404, "error": "Modem not found in inventory"}
@@ -294,6 +342,21 @@ class OfdmSubcarrierService:
             "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "channels": out,
         }
+        # The modem itself knows which profile it is on (channel id -> profile id); attach it by CMTS channel id.
+        for ch in out:
+            channel_id = (ch.get("geometry") or {}).get("channel_id")
+            if current_profiles and channel_id in current_profiles:
+                ch["current_profile"] = current_profiles[channel_id]
+        if render:
+            from .plot import render_channel_png
+            for ch in out:
+                if ch.get("has_data"):
+                    try:
+                        ch["plot_png_base64"] = await asyncio.to_thread(
+                            render_channel_png, ch, {"cmts": result["cmts"], "mac": mac, "fetched_at": result["fetched_at"]})
+                    except Exception as exc:
+                        logger.warning("DS OFDM subcarrier plot failed: %s", exc)
+                        ch["plot_error"] = str(exc)[:160]
         return result
 
 
